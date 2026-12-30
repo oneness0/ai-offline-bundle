@@ -77,9 +77,9 @@ jobs:
           gpgkey=https://pkgs.k8s.io/core:/stable:/${K8S_MINOR}/rpm/repodata/repomd.xml.key
           REPO
           dnf makecache
-          dnf download --resolve --alldeps --destdir=/bundle/rpms/docker \
+          dnf download --resolve --alldeps --arch=x86_64,noarch --destdir=/bundle/rpms/docker \
             docker-ce docker-ce-cli docker-buildx-plugin docker-compose-plugin containerd.io
-          dnf download --resolve --alldeps --destdir=/bundle/rpms/k8s \
+          dnf download --resolve --alldeps --arch=x86_64,noarch --destdir=/bundle/rpms/k8s \
             containerd.io kubeadm-${K8S_VER} kubelet-${K8S_VER} kubectl-${K8S_VER} \
             kubernetes-cni cri-tools conntrack-tools socat iproute-tc iptables-nft
           rm -f /bundle/rpms/*/*.i686.rpm

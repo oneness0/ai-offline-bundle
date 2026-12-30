@@ -31,47 +31,91 @@ jobs:
       WORK: /tmp/patch-work
 
     steps:
-      - name: Check Docker version and available tools
-        run: |
-          docker version
-          docker save --help | grep -E -- '--platform|output' || true
-          which skopeo crane jq python3 || true
-
-      - name: Pull linux/amd64 images and inspect
+      - name: Check tool versions and inspect upstream raw manifests
         run: |
           set -euo pipefail
-          mkdir -p "$WORK"
+          mkdir -p "$WORK/parts"
+          skopeo --version
+          docker version --format 'Client={{.Client.Version}} Server={{.Server.Version}} API={{.Server.APIVersion}}'
           for img in "$COREDNS_IMAGE" "$ETCD_IMAGE"; do
-            echo "=== Pull $img (linux/amd64) ==="
-            docker pull --platform linux/amd64 "$img"
-            docker image inspect "$img" \
-              --format 'Id={{.Id}} Os={{.Os}} Arch={{.Architecture}} Size={{.Size}} Layers={{len .RootFS.Layers}} RepoDigests={{.RepoDigests}}'
+            echo "=== Raw manifest: $img ==="
+            skopeo inspect --raw "docker://${img}" | jq .
           done
-          python3 - <<'PY'
-          import json, os, subprocess
-          imgs = [os.environ["COREDNS_IMAGE"], os.environ["ETCD_IMAGE"]]
-          for img in imgs:
-              out = subprocess.check_output(["docker", "image", "inspect", img], text=True)
-              data = json.loads(out)[0]
-              os_name = data.get("Os")
-              arch = data.get("Architecture")
-              size = int(data.get("Size") or 0)
-              layers = (data.get("RootFS") or {}).get("Layers") or []
-              print(f"PRE-SAVE CHECK {img}: Os={os_name} Arch={arch} Size={size} ({size/1048576:.2f} MiB) Layers={len(layers)}")
-              assert os_name == "linux", f"{img}: unexpected Os={os_name}"
-              assert arch == "amd64", f"{img}: unexpected Arch={arch}"
-              assert size > 10 * 1024 * 1024, f"{img}: size too small ({size} bytes)"
-              assert len(layers) > 0, f"{img}: empty RootFS.Layers"
-          PY
 
-      - name: Save single-platform linux/amd64 tar archive
+      - name: Export pure single-platform linux/amd64 docker-archives via skopeo
+        run: |
+          set -euo pipefail
+          skopeo copy --override-os linux --override-arch amd64 \
+            "docker://${COREDNS_IMAGE}" \
+            "docker-archive:${WORK}/parts/coredns.tar:${COREDNS_IMAGE}"
+          skopeo copy --override-os linux --override-arch amd64 \
+            "docker://${ETCD_IMAGE}" \
+            "docker-archive:${WORK}/parts/etcd.tar:${ETCD_IMAGE}"
+          ls -lh "$WORK/parts/"
+          echo "=== coredns.tar entries ==="
+          tar -tf "$WORK/parts/coredns.tar"
+          echo "=== etcd.tar entries ==="
+          tar -tf "$WORK/parts/etcd.tar"
+
+      - name: Merge single-platform docker-archives into one tar
         run: |
           set -euo pipefail
           OUTTAR="$WORK/${OUT_BASE}.tar"
-          docker save --platform linux/amd64 -o "$OUTTAR" "$COREDNS_IMAGE" "$ETCD_IMAGE"
+          python3 - "$OUTTAR" "$WORK/parts/coredns.tar" "$WORK/parts/etcd.tar" <<'PY'
+          import io, json, sys, tarfile
+
+          out_path = sys.argv[1]
+          part_paths = sys.argv[2:]
+
+          merged_manifest = []
+          merged_repos = {}
+          written = {}
+
+          with tarfile.open(out_path, "w") as out_tf:
+              for p in part_paths:
+                  with tarfile.open(p, "r") as in_tf:
+                      for m in in_tf.getmembers():
+                          name = m.name.removeprefix("./")
+                          if name == "manifest.json":
+                              data = json.load(in_tf.extractfile(m))
+                              merged_manifest.extend(data)
+                              continue
+                          if name == "repositories":
+                              data = json.load(in_tf.extractfile(m))
+                              for repo, tags in data.items():
+                                  merged_repos.setdefault(repo, {}).update(tags)
+                              continue
+                          if name in written:
+                              if written[name] != m.size:
+                                  raise RuntimeError(f"Collision on {name}: {written[name]} vs {m.size}")
+                              continue
+                          fobj = in_tf.extractfile(m) if m.isfile() else None
+                          info = tarfile.TarInfo(name=name)
+                          info.size = m.size if m.isfile() else 0
+                          info.mode = m.mode
+                          info.type = m.type
+                          info.mtime = m.mtime
+                          out_tf.addfile(info, fobj)
+                          written[name] = m.size
+
+              mf_bytes = json.dumps(merged_manifest, indent=2).encode("utf-8")
+              mf_info = tarfile.TarInfo(name="manifest.json")
+              mf_info.size = len(mf_bytes)
+              mf_info.mode = 0o644
+              out_tf.addfile(mf_info, io.BytesIO(mf_bytes))
+
+              if merged_repos:
+                  rp_bytes = json.dumps(merged_repos, indent=2).encode("utf-8")
+                  rp_info = tarfile.TarInfo(name="repositories")
+                  rp_info.size = len(rp_bytes)
+                  rp_info.mode = 0o644
+                  out_tf.addfile(rp_info, io.BytesIO(rp_bytes))
+
+          print(f"Merged {len(part_paths)} archives -> {out_path} ({len(merged_manifest)} images)")
+          PY
           ls -lh "$OUTTAR"
-          echo "=== Archive entries (first 60) ==="
-          tar -tf "$OUTTAR" | head -n 60
+          echo "=== Merged tar entries ==="
+          tar -tf "$OUTTAR"
 
       - name: Verify tar structure (manifest.json / index.json / blob sizes)
         run: |
@@ -127,9 +171,9 @@ jobs:
         run: |
           set -euo pipefail
           OUTTAR="$WORK/${OUT_BASE}.tar"
-          docker rmi -f "$COREDNS_IMAGE" "$ETCD_IMAGE"
+          docker rmi -f "$COREDNS_IMAGE" "$ETCD_IMAGE" >/dev/null 2>&1 || true
           if docker image inspect "$COREDNS_IMAGE" >/dev/null 2>&1 || docker image inspect "$ETCD_IMAGE" >/dev/null 2>&1; then
-            echo "ERROR: images still present after rmi"
+            echo "ERROR: images still present before load"
             exit 1
           fi
           docker load -i "$OUTTAR"
@@ -222,6 +266,6 @@ jobs:
           gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1 || \
             gh release create "$TAG" -R "${{ github.repository }}" \
               --title "K8s v1.38.0 Patch: CoreDNS v1.15.0 + etcd 3.7.3-0 (linux/amd64)" \
-              --notes "Verified single-platform linux/amd64 docker-archive patch for coredns:v1.15.0 and etcd:3.7.3-0 (no attestation stubs). Verify with ${OUT_BASE}.sha256."
+              --notes "Verified single-platform linux/amd64 docker-archive patch for coredns:v1.15.0 and etcd:3.7.3-0 (exported via skopeo, zero attestation stubs). Verify with ${OUT_BASE}.sha256."
           gh release upload "$TAG" -R "${{ github.repository }}" --clobber \
             "${OUT_BASE}.tar.gz" "${OUT_BASE}.sha256"

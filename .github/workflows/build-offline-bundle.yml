@@ -1,0 +1,183 @@
+name: Build Rocky 9 Offline Bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      k8s_minor:
+        description: 'Kubernetes minor version'
+        default: 'v1.38'
+      k8s_ver:
+        description: 'Kubernetes exact version'
+        default: '1.38.0'
+      harbor_ver:
+        description: 'Harbor release tag'
+        default: 'v2.16.0'
+      flannel_ver:
+        description: 'Flannel release tag'
+        default: 'v0.29.0'
+      argocd_ver:
+        description: 'Argo CD release tag'
+        default: 'v3.6.7'
+      sonar_image:
+        description: 'SonarQube image'
+        default: 'sonarqube:26.12.0.136340-community'
+      pg_image:
+        description: 'PostgreSQL image'
+        default: 'postgres:18'
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      BASE: /tmp/offline-bundle
+      K8S_MINOR: ${{ inputs.k8s_minor || 'v1.38' }}
+      K8S_VER: ${{ inputs.k8s_ver || '1.38.0' }}
+      HARBOR_VER: ${{ inputs.harbor_ver || 'v2.16.0' }}
+      FLANNEL_VER: ${{ inputs.flannel_ver || 'v0.29.0' }}
+      ARGOCD_VER: ${{ inputs.argocd_ver || 'v3.6.7' }}
+      SONAR_IMAGE: ${{ inputs.sonar_image || 'sonarqube:26.12.0.136340-community' }}
+      PG_IMAGE: ${{ inputs.pg_image || 'postgres:18' }}
+
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h
+
+      - name: Prepare directories
+        run: |
+          mkdir -p "$BASE"/{rpms/docker,rpms/k8s,images,manifests,harbor}
+
+      - name: Download Harbor offline installer and manifests
+        run: |
+          curl -fL "https://github.com/goharbor/harbor/releases/download/${HARBOR_VER}/harbor-offline-installer-${HARBOR_VER}-amd64.tgz" \
+            -o "$BASE/harbor/harbor-offline-installer-${HARBOR_VER}-amd64.tgz"
+          curl -fL "https://github.com/flannel-io/flannel/releases/download/${FLANNEL_VER}/kube-flannel.yml" \
+            -o "$BASE/manifests/kube-flannel.yml"
+          curl -fL "https://raw.githubusercontent.com/argoproj/argo-cd/${ARGOCD_VER}/manifests/install.yaml" \
+            -o "$BASE/manifests/argocd-install.yaml"
+
+      - name: Download all el9 RPMs in rockylinux:9 container
+        run: |
+          cat <<'SCRIPT' > /tmp/download-rpms.sh
+          #!/usr/bin/env bash
+          set -euo pipefail
+          dnf install -y dnf-plugins-core dnf-utils
+          dnf config-manager --add-repo https://download.docker.com/linux/rhel/docker-ce.repo
+          cat <<REPO > /etc/yum.repos.d/kubernetes.repo
+          [kubernetes]
+          name=Kubernetes
+          baseurl=https://pkgs.k8s.io/core:/stable:/${K8S_MINOR}/rpm/
+          enabled=1
+          gpgcheck=1
+          gpgkey=https://pkgs.k8s.io/core:/stable:/${K8S_MINOR}/rpm/repodata/repomd.xml.key
+          REPO
+          dnf makecache
+          dnf download --resolve --alldeps --destdir=/bundle/rpms/docker \
+            docker-ce docker-ce-cli docker-buildx-plugin docker-compose-plugin containerd.io
+          dnf download --resolve --alldeps --destdir=/bundle/rpms/k8s \
+            containerd.io kubeadm-${K8S_VER} kubelet-${K8S_VER} kubectl-${K8S_VER} \
+            kubernetes-cni cri-tools conntrack-tools socat iproute-tc iptables-nft
+          rm -f /bundle/rpms/*/*.i686.rpm
+          rpm -ivh --nodeps --force /bundle/rpms/k8s/kubeadm-*.rpm
+          kubeadm config images list --kubernetes-version=v${K8S_VER} > /bundle/manifests/k8s-images.txt
+          grep '/pause:' /bundle/manifests/k8s-images.txt > /bundle/manifests/pause-image.txt
+          cat /bundle/manifests/k8s-images.txt
+          SCRIPT
+          chmod +x /tmp/download-rpms.sh
+          docker run --rm --platform linux/amd64 \
+            -e K8S_MINOR="$K8S_MINOR" -e K8S_VER="$K8S_VER" \
+            -v "$BASE:/bundle" -v /tmp/download-rpms.sh:/download-rpms.sh:ro \
+            rockylinux:9 bash /download-rpms.sh
+
+      - name: Pull and save all container images
+        run: |
+          extract_imgs() {
+            grep -Eo 'image: "?[^ "]+' "$1" | sed -E 's/image: "*([^"]+)"?/\1/' | sort -u > "$2"
+          }
+          extract_imgs "$BASE/manifests/kube-flannel.yml" "$BASE/manifests/flannel-images.txt"
+          extract_imgs "$BASE/manifests/argocd-install.yaml" "$BASE/manifests/argocd-images.txt"
+
+          save_group() {
+            local name="$1" listfile="$2" outtar="$3"
+            echo "=== Pulling group: $name ==="
+            mapfile -t imgs < <(grep -v '^[[:space:]]*$' "$listfile" | sort -u)
+            for img in "${imgs[@]}"; do
+              echo "  pull $img"
+              docker pull --platform linux/amd64 "$img"
+            done
+            docker save -o "$outtar" "${imgs[@]}"
+            ls -lh "$outtar"
+          }
+
+          save_group "k8s-system" "$BASE/manifests/k8s-images.txt"     "$BASE/images/k8s-system-v${K8S_VER}.tar"
+          save_group "flannel"    "$BASE/manifests/flannel-images.txt" "$BASE/images/flannel-${FLANNEL_VER}.tar"
+          save_group "argocd"     "$BASE/manifests/argocd-images.txt"  "$BASE/images/argocd-${ARGOCD_VER}.tar"
+
+          printf '%s\n%s\n' "$SONAR_IMAGE" "$PG_IMAGE" > /tmp/sonar-pg.txt
+          save_group "sonar-pg18" /tmp/sonar-pg.txt "$BASE/images/sonarqube-pg18.tar"
+
+          docker image prune -af >/dev/null || true
+
+      - name: Compress groups separately (easier to download in China)
+        run: |
+          mkdir -p /tmp/out
+          tar -czf /tmp/out/01-rpms-and-manifests.tar.gz -C "$BASE" rpms manifests
+          mv "$BASE/harbor/"*.tgz /tmp/out/
+          gzip -c "$BASE/images/k8s-system-v${K8S_VER}.tar" > "/tmp/out/03-images-k8s-system-v${K8S_VER}.tar.gz"
+          tar -czf "/tmp/out/04-images-flannel-argocd.tar.gz" -C "$BASE/images" "flannel-${FLANNEL_VER}.tar" "argocd-${ARGOCD_VER}.tar"
+          gzip -c "$BASE/images/sonarqube-pg18.tar" > /tmp/out/05-images-sonarqube-pg18.tar.gz
+          rm -rf "$BASE"
+          (cd /tmp/out && sha256sum * > SHA256SUMS.txt)
+          ls -lh /tmp/out
+
+      - name: Upload 01-rpms-and-manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: 01-rpms-and-manifests
+          path: /tmp/out/01-rpms-and-manifests.tar.gz
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload 02-harbor
+        uses: actions/upload-artifact@v4
+        with:
+          name: 02-harbor
+          path: /tmp/out/harbor-offline-installer-*.tgz
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload 03-images-k8s-system
+        uses: actions/upload-artifact@v4
+        with:
+          name: 03-images-k8s-system
+          path: /tmp/out/03-images-k8s-system-*.tar.gz
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload 04-images-flannel-argocd
+        uses: actions/upload-artifact@v4
+        with:
+          name: 04-images-flannel-argocd
+          path: /tmp/out/04-images-flannel-argocd.tar.gz
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload 05-images-sonarqube-pg18
+        uses: actions/upload-artifact@v4
+        with:
+          name: 05-images-sonarqube-pg18
+          path: /tmp/out/05-images-sonarqube-pg18.tar.gz
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: 00-SHA256SUMS
+          path: /tmp/out/SHA256SUMS.txt
+          retention-days: 7

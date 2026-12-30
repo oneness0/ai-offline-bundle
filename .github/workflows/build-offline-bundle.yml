@@ -104,15 +104,108 @@ jobs:
 
           save_group() {
             local name="$1" listfile="$2" outtar="$3"
-            echo "=== Pulling group: $name ==="
+            local tmpdir
+            tmpdir="$(mktemp -d)"
+            echo "=== Exporting group (linux/amd64 via skopeo): $name ==="
             mapfile -t imgs < <(grep -v '^[[:space:]]*$' "$listfile" | sort -u)
+            local part_tars=()
+            local i=0
             for img in "${imgs[@]}"; do
-              echo "  pull $img"
-              docker pull --platform linux/amd64 "$img"
+              echo "  skopeo copy $img"
+              local part="${tmpdir}/${i}.tar"
+              skopeo copy --override-os linux --override-arch amd64 \
+                "docker://${img}" "docker-archive:${part}:${img}"
+              part_tars+=("$part")
+              i=$((i + 1))
             done
-            docker save -o "$outtar" "${imgs[@]}"
+
+            python3 - "$outtar" "${part_tars[@]}" <<'PY'
+          import copy, io, json, sys, tarfile
+
+          out_path = sys.argv[1]
+          part_paths = sys.argv[2:]
+          merged_manifest = []
+          merged_repos = {}
+          written = {}
+
+          with tarfile.open(out_path, "w") as out_tf:
+              for p in part_paths:
+                  with tarfile.open(p, "r") as in_tf:
+                      for m in in_tf.getmembers():
+                          name = m.name.removeprefix("./")
+                          if name == "manifest.json":
+                              merged_manifest.extend(json.load(in_tf.extractfile(m)))
+                              continue
+                          if name == "repositories":
+                              data = json.load(in_tf.extractfile(m))
+                              for repo, tags in data.items():
+                                  merged_repos.setdefault(repo, {}).update(tags)
+                              continue
+                          sig = (m.type, m.size, m.linkname)
+                          if name in written:
+                              if written[name] != sig:
+                                  raise RuntimeError(f"Collision on {name}: {written[name]} vs {sig}")
+                              continue
+                          fobj = in_tf.extractfile(m) if m.isfile() else None
+                          info = copy.copy(m)
+                          info.name = name
+                          out_tf.addfile(info, fobj)
+                          written[name] = sig
+
+              mf_bytes = json.dumps(merged_manifest, indent=2).encode("utf-8")
+              mf_info = tarfile.TarInfo(name="manifest.json")
+              mf_info.size = len(mf_bytes)
+              mf_info.mode = 0o644
+              out_tf.addfile(mf_info, io.BytesIO(mf_bytes))
+
+              if merged_repos:
+                  rp_bytes = json.dumps(merged_repos, indent=2).encode("utf-8")
+                  rp_info = tarfile.TarInfo(name="repositories")
+                  rp_info.size = len(rp_bytes)
+                  rp_info.mode = 0o644
+                  out_tf.addfile(rp_info, io.BytesIO(rp_bytes))
+          PY
+
+            python3 - "$outtar" "${imgs[@]}" <<'PY'
+          import json, sys, tarfile
+
+          tar_path, expected = sys.argv[1], set(sys.argv[2:])
+          with tarfile.open(tar_path, "r") as tf:
+              members = {m.name.removeprefix("./"): m for m in tf.getmembers()}
+              assert "manifest.json" in members, f"{tar_path}: missing manifest.json"
+              mf = json.load(tf.extractfile(members["manifest.json"]))
+              found = set()
+              for entry in mf:
+                  tags = entry.get("RepoTags") or []
+                  found.update(tags)
+                  layers = entry.get("Layers") or []
+                  assert layers, f"{tags}: empty layers"
+                  layer_bytes = 0
+                  for l in layers:
+                      ln = l.removeprefix("./")
+                      assert ln in members, f"{tags}: missing layer {ln}"
+                      layer_bytes += members[ln].size
+                  cfg = json.load(tf.extractfile(members[entry["Config"].removeprefix("./")]))
+                  c_os, c_arch = cfg.get("os"), cfg.get("architecture")
+                  print(f"  VERIFIED {tags}: os={c_os} arch={c_arch} layers={len(layers)} layer_bytes={layer_bytes}")
+                  assert c_os == "linux" and c_arch == "amd64", f"{tags}: bad platform {c_os}/{c_arch}"
+                  assert layer_bytes > 100 * 1024, f"{tags}: suspiciously small layer_bytes={layer_bytes}"
+              missing = expected - found
+              assert not missing, f"{tar_path}: missing expected images {missing}"
+              if "index.json" in members:
+                  idx = json.load(tf.extractfile(members["index.json"]))
+                  for d in idx.get("manifests", []):
+                      plat = d.get("platform") or {}
+                      ann = d.get("annotations") or {}
+                      assert plat.get("architecture") != "unknown", f"Attestation manifest found: {d}"
+                      assert "vnd.docker.reference.type" not in ann, f"Attestation reference found: {d}"
+          PY
+
+            rm -rf "$tmpdir"
             ls -lh "$outtar"
           }
+
+          command -v skopeo >/dev/null || { sudo apt-get update && sudo apt-get install -y skopeo; }
 
           save_group "k8s-system" "$BASE/manifests/k8s-images.txt"     "$BASE/images/k8s-system-v${K8S_VER}.tar"
           save_group "flannel"    "$BASE/manifests/flannel-images.txt" "$BASE/images/flannel-${FLANNEL_VER}.tar"

@@ -62,7 +62,7 @@ jobs:
           set -euo pipefail
           OUTTAR="$WORK/${OUT_BASE}.tar"
           python3 - "$OUTTAR" "$WORK/parts/coredns.tar" "$WORK/parts/etcd.tar" <<'PY'
-          import io, json, sys, tarfile
+          import copy, io, json, sys, tarfile
 
           out_path = sys.argv[1]
           part_paths = sys.argv[2:]
@@ -85,18 +85,16 @@ jobs:
                               for repo, tags in data.items():
                                   merged_repos.setdefault(repo, {}).update(tags)
                               continue
+                          sig = (m.type, m.size, m.linkname)
                           if name in written:
-                              if written[name] != m.size:
-                                  raise RuntimeError(f"Collision on {name}: {written[name]} vs {m.size}")
+                              if written[name] != sig:
+                                  raise RuntimeError(f"Collision on {name}: {written[name]} vs {sig}")
                               continue
                           fobj = in_tf.extractfile(m) if m.isfile() else None
-                          info = tarfile.TarInfo(name=name)
-                          info.size = m.size if m.isfile() else 0
-                          info.mode = m.mode
-                          info.type = m.type
-                          info.mtime = m.mtime
+                          info = copy.copy(m)
+                          info.name = name
                           out_tf.addfile(info, fobj)
-                          written[name] = m.size
+                          written[name] = sig
 
               mf_bytes = json.dumps(merged_manifest, indent=2).encode("utf-8")
               mf_info = tarfile.TarInfo(name="manifest.json")

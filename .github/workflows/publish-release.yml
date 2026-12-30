@@ -1,0 +1,39 @@
+name: Publish Bundle to Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Build run ID to copy artifacts from'
+        default: '52710063133'
+      tag:
+        description: 'Release tag'
+        default: 'bundle-20261230'
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts from build run (cloud-to-cloud, instant)
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.run_id || '52710063133' }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: /tmp/arts
+          merge-multiple: true
+
+      - name: Show files
+        run: ls -lh /tmp/arts
+
+      - name: Create Release and upload public direct-download assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || 'bundle-20261230' }}
+        run: |
+          gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "$TAG" -R "${{ github.repository }}" --title "Rocky 9.7 Offline Bundle ($TAG)" --notes "Official open-source packages only (no secrets). Verify with SHA256SUMS.txt."
+          gh release upload "$TAG" -R "${{ github.repository }}" --clobber /tmp/arts/*

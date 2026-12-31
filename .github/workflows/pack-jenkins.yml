@@ -577,7 +577,7 @@ jobs:
 
                   def future = plugin.deploy(true)
                   def job = future.get(180, TimeUnit.SECONDS)
-                  def status = job.getStatus()
+                  def status = job.status
                   println "[UC-SMOKE] deploy(${targetPluginId}) status=${status}"
                   if (status.getClass().getSimpleName() != "Success") {
                       throw new IllegalStateException("[UC-SMOKE] Plugin install did not succeed: ${status}")

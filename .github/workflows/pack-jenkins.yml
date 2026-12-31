@@ -529,6 +529,7 @@ jobs:
           # then install gitlab-branch-source (plus 3 missing deps)
           cat > "$SMOKE_HOME/init.groovy.d/99-uc-smoke.groovy" <<'EOF'
           import hudson.init.InitMilestone
+          import hudson.security.ACL
           import hudson.util.FormValidation
           import jenkins.model.Jenkins
           import java.util.concurrent.TimeUnit
@@ -541,52 +542,54 @@ jobs:
           }
 
           Thread.start("uc-smoke-runner") {
-              try {
-                  def deadline = System.currentTimeMillis() + 180_000L
-                  while (Jenkins.get().initLevel != InitMilestone.COMPLETED) {
-                      if (System.currentTimeMillis() > deadline) {
-                          throw new IllegalStateException("[UC-SMOKE] Timed out waiting for InitMilestone.COMPLETED")
+              ACL.as2(ACL.SYSTEM2).withCloseable {
+                  try {
+                      def deadline = System.currentTimeMillis() + 180_000L
+                      while (Jenkins.get().initLevel != InitMilestone.COMPLETED) {
+                          if (System.currentTimeMillis() > deadline) {
+                              throw new IllegalStateException("[UC-SMOKE] Timed out waiting for InitMilestone.COMPLETED")
+                          }
+                          Thread.sleep(1000L)
                       }
-                      Thread.sleep(1000L)
-                  }
 
-                  def uc = Jenkins.get().updateCenter
-                  def site = uc.getById("default")
-                  if (site == null) {
-                      throw new IllegalStateException("[UC-SMOKE] default UpdateSite is null")
-                  }
-                  println "[UC-SMOKE] Checking UpdateSite URL: " + site.getUrl()
-                  def fv = site.updateDirectlyNow(false)
-                  println "[UC-SMOKE] updateDirectlyNow result: kind=${fv.kind} message=${fv.message}"
-                  if (fv.kind != FormValidation.Kind.OK) {
-                      throw new IllegalStateException("[UC-SMOKE] UpdateSite verification failed (expected OK): ${fv.kind} ${fv.message}")
-                  }
+                      def uc = Jenkins.get().updateCenter
+                      def site = uc.getById("default")
+                      if (site == null) {
+                          throw new IllegalStateException("[UC-SMOKE] default UpdateSite is null")
+                      }
+                      println "[UC-SMOKE] Checking UpdateSite URL: " + site.getUrl()
+                      def fv = site.updateDirectlyNow(false)
+                      println "[UC-SMOKE] updateDirectlyNow result: kind=${fv.kind} message=${fv.message}"
+                      if (fv.kind != FormValidation.Kind.OK) {
+                          throw new IllegalStateException("[UC-SMOKE] UpdateSite verification failed (expected OK): ${fv.kind} ${fv.message}")
+                      }
 
-                  def targetPluginId = "gitlab-branch-source"
-                  def plugin = site.getPlugin(targetPluginId)
-                  if (plugin == null) {
-                      throw new IllegalStateException("[UC-SMOKE] Plugin '${targetPluginId}' not found in private update center")
-                  }
-                  println "[UC-SMOKE] Found ${targetPluginId} version=${plugin.version} url=${plugin.url}"
-                  if (!plugin.url.startsWith("http://jenkins-uc/plugins/")) {
-                      throw new IllegalStateException("[UC-SMOKE] Unexpected plugin URL: ${plugin.url}")
-                  }
+                      def targetPluginId = "gitlab-branch-source"
+                      def plugin = site.getPlugin(targetPluginId)
+                      if (plugin == null) {
+                          throw new IllegalStateException("[UC-SMOKE] Plugin '${targetPluginId}' not found in private update center")
+                      }
+                      println "[UC-SMOKE] Found ${targetPluginId} version=${plugin.version} url=${plugin.url}"
+                      if (!plugin.url.startsWith("http://jenkins-uc/plugins/")) {
+                          throw new IllegalStateException("[UC-SMOKE] Unexpected plugin URL: ${plugin.url}")
+                      }
 
-                  def future = plugin.deploy(true)
-                  def job = future.get(180, TimeUnit.SECONDS)
-                  def status = job.getStatus()
-                  println "[UC-SMOKE] deploy(${targetPluginId}) status=${status}"
-                  if (status.getClass().getSimpleName() != "Success") {
-                      throw new IllegalStateException("[UC-SMOKE] Plugin install did not succeed: ${status}")
-                  }
+                      def future = plugin.deploy(true)
+                      def job = future.get(180, TimeUnit.SECONDS)
+                      def status = job.getStatus()
+                      println "[UC-SMOKE] deploy(${targetPluginId}) status=${status}"
+                      if (status.getClass().getSimpleName() != "Success") {
+                          throw new IllegalStateException("[UC-SMOKE] Plugin install did not succeed: ${status}")
+                      }
 
-                  marker.text = "OK\n"
-                  println "[UC-SMOKE] PHASE1_SUCCESS"
-              } catch (Throwable t) {
-                  def failMarker = new File(Jenkins.get().root, ".uc-smoke-phase1-failed")
-                  failMarker.text = t.toString() + "\n"
-                  System.err.println("[UC-SMOKE] PHASE1_FAILED: " + t)
-                  t.printStackTrace(System.err)
+                      marker.text = "OK\n"
+                      println "[UC-SMOKE] PHASE1_SUCCESS"
+                  } catch (Throwable t) {
+                      def failMarker = new File(Jenkins.get().root, ".uc-smoke-phase1-failed")
+                      failMarker.text = t.toString() + "\n"
+                      System.err.println("[UC-SMOKE] PHASE1_FAILED: " + t)
+                      t.printStackTrace(System.err)
+                  }
               }
           }
           EOF

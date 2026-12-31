@@ -281,6 +281,7 @@ jobs:
           timestamper
           ansicolor
           dark-theme
+          mcp-server
           EOF
           chmod 777 "$WORK/plugins-out"
           docker run --rm \
@@ -397,7 +398,8 @@ jobs:
           echo "HTTP status: $login_code"
           test "$login_code" = "200"
 
-          echo "=== Verify all 13 target plugins unpacked and loaded ==="
+          target_count="$(grep -cve '^[[:space:]]*\(#\|$\)' "$WORK/jenkins-plugins.txt")"
+          echo "=== Verify all ${target_count} target plugins unpacked and loaded ==="
           while IFS= read -r plugin_id; do
             [ -n "$plugin_id" ] || continue
             docker exec jenkins-smoke test -d "/var/jenkins_home/plugins/${plugin_id}"
@@ -427,10 +429,17 @@ jobs:
           set -euo pipefail
           cd "$WORK"
           PLUGIN_COUNT="$(tar -tzf "${PLUGINS_OUT_BASE}.tar.gz" | wc -l)"
-          gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1 || \
+          REL_TITLE="Jenkins LTS (${JENKINS_IMAGE}) + Agent + ${PLUGIN_COUNT} Plugins Offline (linux/amd64)"
+          REL_NOTES="Verified single-platform linux/amd64 docker-archive for ${JENKINS_IMAGE} + ${AGENT_IMAGE} and ${PLUGIN_COUNT} offline *.jpi plugins (smoke-tested with --network none). Verify with ${IMAGES_OUT_BASE}.sha256 and ${PLUGINS_OUT_BASE}.sha256."
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release edit "$TAG" -R "${{ github.repository }}" \
+              --title "$REL_TITLE" \
+              --notes "$REL_NOTES"
+          else
             gh release create "$TAG" -R "${{ github.repository }}" \
-              --title "Jenkins LTS (${JENKINS_IMAGE}) + Agent + ${PLUGIN_COUNT} Plugins Offline (linux/amd64)" \
-              --notes "Verified single-platform linux/amd64 docker-archive for ${JENKINS_IMAGE} + ${AGENT_IMAGE} and ${PLUGIN_COUNT} offline *.jpi plugins (smoke-tested with --network none). Verify with ${IMAGES_OUT_BASE}.sha256 and ${PLUGINS_OUT_BASE}.sha256."
+              --title "$REL_TITLE" \
+              --notes "$REL_NOTES"
+          fi
           gh release upload "$TAG" -R "${{ github.repository }}" --clobber \
             "${IMAGES_OUT_BASE}.tar.gz" \
             "${IMAGES_OUT_BASE}.sha256" \

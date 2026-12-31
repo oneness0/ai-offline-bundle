@@ -1,0 +1,10 @@
+localization-zh-cn
+configuration-as-code
+credentials
+credentials-binding
+plain-credentials
+ssh-credentials
+git
+gitlab-plugin
+workflow-aggregator
+mcp-server

@@ -1,23 +1,32 @@
-name: Pack Jenkins LTS and Offline Plugins (linux/amd64)
+name: Pack Jenkins LTS, Nginx UC, Core Plugins and Private Update Center (linux/amd64)
 
 on:
   workflow_dispatch:
     inputs:
       tag:
         description: 'Release tag to publish archives'
-        default: 'jenkins-20261231'
+        default: 'jenkins-20261231-uc'
       jenkins_image:
         description: 'Jenkins LTS image'
         default: 'jenkins/jenkins:2.580.3-lts-jdk21'
       agent_image:
         description: 'Jenkins inbound-agent image'
         default: 'jenkins/inbound-agent:3398.v6017b_7079644-2-jdk21'
+      nginx_image:
+        description: 'Pinned Nginx alpine image for private update center'
+        default: 'nginx:1.28.3-alpine3.23'
+      core_version:
+        description: 'Jenkins LTS core version for update center metadata'
+        default: '2.580.3'
       images_out_base:
         description: 'Output image archive base name (without .tar.gz)'
         default: 'jenkins-lts-offline'
-      plugins_out_base:
-        description: 'Output plugins archive base name (without .tar.gz)'
-        default: 'jenkins-plugins-offline'
+      core_plugins_out_base:
+        description: 'Output core plugins archive base name (without .tar.gz)'
+        default: 'jenkins-core-plugins-offline'
+      uc_market_out_base:
+        description: 'Output private update center market archive base name (without .tar.gz)'
+        default: 'jenkins-uc-market-offline'
 
 permissions:
   contents: write
@@ -25,23 +34,38 @@ permissions:
 jobs:
   pack:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
-      TAG: ${{ inputs.tag || 'jenkins-20261231' }}
+      TAG: ${{ inputs.tag || 'jenkins-20261231-uc' }}
       JENKINS_IMAGE: ${{ inputs.jenkins_image || 'jenkins/jenkins:2.580.3-lts-jdk21' }}
       AGENT_IMAGE: ${{ inputs.agent_image || 'jenkins/inbound-agent:3398.v6017b_7079644-2-jdk21' }}
+      NGINX_IMAGE: ${{ inputs.nginx_image || 'nginx:1.28.3-alpine3.23' }}
+      CORE_VERSION: ${{ inputs.core_version || '2.580.3' }}
       IMAGES_OUT_BASE: ${{ inputs.images_out_base || 'jenkins-lts-offline' }}
-      PLUGINS_OUT_BASE: ${{ inputs.plugins_out_base || 'jenkins-plugins-offline' }}
+      CORE_PLUGINS_OUT_BASE: ${{ inputs.core_plugins_out_base || 'jenkins-core-plugins-offline' }}
+      UC_MARKET_OUT_BASE: ${{ inputs.uc_market_out_base || 'jenkins-uc-market-offline' }}
       WORK: /tmp/jenkins-work
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21 (for signing with Jenkins WAR json-lib)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
       - name: Check tool versions and inspect upstream raw manifests
         run: |
           set -euo pipefail
-          mkdir -p "$WORK/parts" "$WORK/plugins-out" "$WORK/smoke-home/plugins"
+          mkdir -p "$WORK/parts" "$WORK/plugins-out" "$WORK/core-plugins-out" \
+            "$WORK/uc-market/www/plugins" "$WORK/uc-market/certs" "$WORK/war-libs" "$WORK/ca-tmp"
           skopeo --version
+          openssl version
+          java -version
           docker version --format 'Client={{.Client.Version}} Server={{.Server.Version}} API={{.Server.APIVersion}}'
-          for img in "$JENKINS_IMAGE" "$AGENT_IMAGE"; do
+          for img in "$JENKINS_IMAGE" "$AGENT_IMAGE" "$NGINX_IMAGE"; do
             echo "=== Raw manifest: $img ==="
             skopeo inspect --raw "docker://${img}" | jq .
           done
@@ -55,13 +79,16 @@ jobs:
           skopeo copy --override-os linux --override-arch amd64 \
             "docker://${AGENT_IMAGE}" \
             "docker-archive:${WORK}/parts/agent.tar:${AGENT_IMAGE}"
+          skopeo copy --override-os linux --override-arch amd64 \
+            "docker://${NGINX_IMAGE}" \
+            "docker-archive:${WORK}/parts/nginx.tar:${NGINX_IMAGE}"
           ls -lh "$WORK/parts/"
 
       - name: Merge single-platform docker-archives into one tar (preserving symlinks)
         run: |
           set -euo pipefail
           OUTTAR="$WORK/${IMAGES_OUT_BASE}.tar"
-          python3 - "$OUTTAR" "$WORK/parts/jenkins.tar" "$WORK/parts/agent.tar" <<'PY'
+          python3 - "$OUTTAR" "$WORK/parts/jenkins.tar" "$WORK/parts/agent.tar" "$WORK/parts/nginx.tar" <<'PY'
           import copy, io, json, sys, tarfile
 
           out_path = sys.argv[1]
@@ -117,7 +144,7 @@ jobs:
         run: |
           set -euo pipefail
           OUTTAR="$WORK/${IMAGES_OUT_BASE}.tar"
-          python3 - "$OUTTAR" "$JENKINS_IMAGE" "$AGENT_IMAGE" <<'PY'
+          python3 - "$OUTTAR" "$JENKINS_IMAGE" "$AGENT_IMAGE" "$NGINX_IMAGE" <<'PY'
           import json, sys, tarfile
 
           tar_path, expected_imgs = sys.argv[1], set(sys.argv[2:])
@@ -173,15 +200,17 @@ jobs:
         run: |
           set -euo pipefail
           OUTTAR="$WORK/${IMAGES_OUT_BASE}.tar"
-          docker rmi -f "$JENKINS_IMAGE" "$AGENT_IMAGE" >/dev/null 2>&1 || true
-          if docker image inspect "$JENKINS_IMAGE" >/dev/null 2>&1 || docker image inspect "$AGENT_IMAGE" >/dev/null 2>&1; then
+          docker rmi -f "$JENKINS_IMAGE" "$AGENT_IMAGE" "$NGINX_IMAGE" >/dev/null 2>&1 || true
+          if docker image inspect "$JENKINS_IMAGE" >/dev/null 2>&1 \
+             || docker image inspect "$AGENT_IMAGE" >/dev/null 2>&1 \
+             || docker image inspect "$NGINX_IMAGE" >/dev/null 2>&1; then
             echo "ERROR: images still present before load"
             exit 1
           fi
           docker load -i "$OUTTAR"
           python3 - <<'PY'
           import json, os, subprocess
-          imgs = [os.environ["JENKINS_IMAGE"], os.environ["AGENT_IMAGE"]]
+          imgs = [os.environ["JENKINS_IMAGE"], os.environ["AGENT_IMAGE"], os.environ["NGINX_IMAGE"]]
           for img in imgs:
               out = subprocess.check_output(["docker", "image", "inspect", img], text=True)
               data = json.loads(out)[0]
@@ -213,15 +242,17 @@ jobs:
           done
           JENKINS_TAG="${JENKINS_IMAGE##*:}"
           AGENT_TAG="${AGENT_IMAGE##*:}"
+          NGINX_TAG="${NGINX_IMAGE##*:}"
           for pair in \
             "${JENKINS_IMAGE}|platform/jenkins:${JENKINS_TAG}" \
-            "${AGENT_IMAGE}|platform/inbound-agent:${AGENT_TAG}"; do
+            "${AGENT_IMAGE}|platform/inbound-agent:${AGENT_TAG}" \
+            "${NGINX_IMAGE}|platform/nginx:${NGINX_TAG}"; do
             src="${pair%%|*}"
             dst="${pair##*|}"
             docker tag "$src" "127.0.0.1:5000/${dst}"
             docker push "127.0.0.1:5000/${dst}"
           done
-          python3 - "$JENKINS_TAG" "$AGENT_TAG" <<'PY'
+          python3 - "$JENKINS_TAG" "$AGENT_TAG" "$NGINX_TAG" <<'PY'
           import json, sys, urllib.request
           accept = ", ".join([
               "application/vnd.docker.distribution.manifest.v2+json",
@@ -232,6 +263,7 @@ jobs:
           targets = [
               ("platform/jenkins", sys.argv[1]),
               ("platform/inbound-agent", sys.argv[2]),
+              ("platform/nginx", sys.argv[3]),
           ]
           for repo, tag in targets:
               url = f"http://127.0.0.1:5000/v2/{repo}/manifests/{tag}"
@@ -267,67 +299,9 @@ jobs:
       - name: Resolve and download all transitive Jenkins plugins via jenkins-plugin-cli
         run: |
           set -euo pipefail
-          cat <<'EOF' > "$WORK/jenkins-plugins.txt"
-          git
-          gitlab-plugin
-          gitlab-branch-source
-          git-parameter
-          list-git-branches-parameter
-          workflow-aggregator
-          pipeline-stage-view
-          pipeline-graph-view
-          pipeline-utility-steps
-          pipeline-input-step
-          lockable-resources
-          build-timeout
-          ws-cleanup
-          copyartifact
-          rebuild
-          parameterized-trigger
-          uno-choice
-          validating-string-parameter
-          hidden-parameter
-          parameter-separator
-          jobConfigHistory
-          audit-trail
-          configuration-as-code
-          role-strategy
-          matrix-auth
-          kubernetes
-          kubernetes-cli
-          docker-workflow
-          docker-commons
-          ssh-agent
-          publish-over-ssh
-          http_request
-          sonar
-          junit
-          code-coverage-api
-          htmlpublisher
-          warnings-ng
-          badge
-          build-name-setter
-          nodejs
-          pipeline-maven
-          golang
-          gradle
-          email-ext
-          mailer
-          generic-webhook-trigger
-          credentials
-          credentials-binding
-          plain-credentials
-          ssh-credentials
-          timestamper
-          ansicolor
-          localization-zh-cn
-          dark-theme
-          mcp-server
-          monitoring
-          EOF
           chmod 777 "$WORK/plugins-out"
           docker run --rm \
-            -v "$WORK/jenkins-plugins.txt:/tmp/plugins.txt:ro" \
+            -v "${GITHUB_WORKSPACE}/configs/jenkins-plugins.txt:/tmp/plugins.txt:ro" \
             -v "$WORK/plugins-out:/out/plugins" \
             --entrypoint jenkins-plugin-cli \
             "$JENKINS_IMAGE" \
@@ -336,134 +310,478 @@ jobs:
             --plugin-file /tmp/plugins.txt \
             --view-all-security-warnings \
             --verbose
-          echo "=== Downloaded plugin files ==="
-          ls -lh "$WORK/plugins-out"
-          echo "Total downloaded files: $(find "$WORK/plugins-out" -maxdepth 1 -type f | wc -l)"
+          echo "Total downloaded files: $(find "$WORK/plugins-out" -maxdepth 1 -type f -name '*.jpi' | wc -l)"
 
-      - name: Package flat *.jpi plugins archive, generate SHA256, and verify contents
+      - name: Fetch upstream update-center.actual.json and build core dir + trimmed UC JSON
         run: |
           set -euo pipefail
-          cd "$WORK/plugins-out"
-          shopt -s nullglob
-          jpis=( *.jpi )
-          if [ "${#jpis[@]}" -eq 0 ]; then
-            echo "ERROR: No .jpi files found in $WORK/plugins-out"
-            exit 1
-          fi
-          tar --sort=name --owner=1000 --group=1000 --numeric-owner \
-            -czf "$WORK/${PLUGINS_OUT_BASE}.tar.gz" "${jpis[@]}"
-          cd "$WORK"
-          gzip -t "${PLUGINS_OUT_BASE}.tar.gz"
-          sha256sum "${PLUGINS_OUT_BASE}.tar.gz" > "${PLUGINS_OUT_BASE}.sha256"
-          cat "${PLUGINS_OUT_BASE}.sha256"
+          UC_URL="https://updates.jenkins.io/dynamic-stable-${CORE_VERSION}/update-center.actual.json"
+          echo "Fetching $UC_URL"
+          curl -fsSL --retry 3 --retry-delay 5 -o "$WORK/upstream-uc.json" "$UC_URL"
+          python3 "${GITHUB_WORKSPACE}/scripts/build-jenkins-uc.py" \
+            --plugins-dir "$WORK/plugins-out" \
+            --core-list "${GITHUB_WORKSPACE}/configs/jenkins-plugins-core.txt" \
+            --full-list "${GITHUB_WORKSPACE}/configs/jenkins-plugins.txt" \
+            --upstream-uc "$WORK/upstream-uc.json" \
+            --core-version "$CORE_VERSION" \
+            --uc-base-url "http://jenkins-uc" \
+            --out-core-dir "$WORK/core-plugins-out" \
+            --out-uc-www "$WORK/uc-market/www" \
+            --out-unsigned-json "$WORK/update-center-unsigned.json"
 
-          python3 - "$WORK/${PLUGINS_OUT_BASE}.tar.gz" "$WORK/jenkins-plugins.txt" <<'PY'
-          import pathlib, sys, tarfile
+      - name: Generate ephemeral CA + signing cert, sign update-center.json with Jenkins WAR json-lib, and destroy private keys
+        run: |
+          set -euo pipefail
+          CA_TMP="$WORK/ca-tmp"
+          trap 'rm -rf "$CA_TMP" "$WORK/war-libs" "$WORK/update-center-unsigned.json"' EXIT
 
-          tar_path = sys.argv[1]
-          plugins_file = sys.argv[2]
-          required = [
-              line.strip()
-              for line in pathlib.Path(plugins_file).read_text(encoding="utf-8").splitlines()
-              if line.strip() and not line.strip().startswith("#")
-          ]
+          # Backdate notBefore by 7 days to tolerate minor intranet clock skew
+          NOT_BEFORE="$(date -u -d '7 days ago' '+%Y%m%d%H%M%SZ')"
+          NOT_AFTER_CA="$(date -u -d '+10 years' '+%Y%m%d%H%M%SZ')"
+          NOT_AFTER_LEAF="$(date -u -d '+10 years' '+%Y%m%d%H%M%SZ')"
 
-          names = []
-          with tarfile.open(tar_path, "r:gz") as tf:
-              for m in tf.getmembers():
-                  assert m.isfile(), f"Non-regular file entry in plugins tar: {m.name} (type={m.type})"
-                  assert not m.name.startswith("/"), f"Absolute path in plugins tar: {m.name}"
-                  assert ".." not in m.name.split("/"), f"Path traversal entry in plugins tar: {m.name}"
-                  assert "/" not in m.name, f"Non-flat entry in plugins tar: {m.name}"
-                  assert m.name.endswith(".jpi"), f"Unexpected non-.jpi entry in plugins tar: {m.name}"
-                  assert m.size > 0, f"Empty .jpi file in plugins tar: {m.name}"
-                  names.append(m.name)
+          cat > "$CA_TMP/ca.cnf" <<'EOF'
+          [ ca ]
+          default_ca = CA_default
+          [ CA_default ]
+          new_certs_dir = /tmp/jenkins-work/ca-tmp
+          database = /tmp/jenkins-work/ca-tmp/index.txt
+          serial = /tmp/jenkins-work/ca-tmp/serial
+          private_key = /tmp/jenkins-work/ca-tmp/ca.key
+          certificate = /tmp/jenkins-work/ca-tmp/ca.crt
+          default_md = sha256
+          policy = policy_loose
+          copy_extensions = none
+          unique_subject = no
+          [ policy_loose ]
+          commonName = supplied
+          organizationName = optional
+          [ v3_ca ]
+          basicConstraints = critical, CA:TRUE
+          keyUsage = critical, keyCertSign, cRLSign
+          subjectKeyIdentifier = hash
+          authorityKeyIdentifier = keyid:always, issuer
+          [ v3_leaf ]
+          basicConstraints = critical, CA:FALSE
+          keyUsage = critical, digitalSignature
+          extendedKeyUsage = critical, codeSigning
+          subjectKeyIdentifier = hash
+          authorityKeyIdentifier = keyid, issuer
+          EOF
+          touch "$CA_TMP/index.txt"
+          echo "1000" > "$CA_TMP/serial"
 
-          missing = [f"{p}.jpi" for p in required if f"{p}.jpi" not in names]
-          assert not missing, f"Missing target plugins in archive: {missing}"
-          print(f"Verified {len(names)} flat *.jpi entries in {tar_path}; all {len(required)} target plugins present.")
+          # Generate Root CA (RSA 4096) and self-signed cert
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$CA_TMP/ca.key"
+          openssl req -new -key "$CA_TMP/ca.key" -subj "/O=Internal AI Platform/CN=Internal Jenkins Update Center Root CA" -out "$CA_TMP/ca.csr"
+          openssl ca -batch -selfsign -config "$CA_TMP/ca.cnf" -extensions v3_ca \
+            -startdate "$NOT_BEFORE" -enddate "$NOT_AFTER_CA" \
+            -in "$CA_TMP/ca.csr" -out "$CA_TMP/ca.crt"
+
+          # Generate Leaf code-signing key (PKCS#8 RSA 4096) and cert signed by Root CA
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$CA_TMP/leaf.key"
+          openssl req -new -key "$CA_TMP/leaf.key" -subj "/O=Internal AI Platform/CN=Internal Jenkins Update Center Signer" -out "$CA_TMP/leaf.csr"
+          openssl ca -batch -config "$CA_TMP/ca.cnf" -extensions v3_leaf \
+            -startdate "$NOT_BEFORE" -enddate "$NOT_AFTER_LEAF" \
+            -in "$CA_TMP/leaf.csr" -out "$CA_TMP/leaf.crt"
+
+          # Extract json-lib and its transitive deps from Jenkins 2.580.3 WAR
+          cid="$(docker create "$JENKINS_IMAGE")"
+          docker cp "${cid}:/usr/share/jenkins/jenkins.war" "$WORK/jenkins.war"
+          docker rm -f "$cid" >/dev/null
+          python3 - "$WORK/jenkins.war" "$WORK/war-libs" <<'PY'
+          import pathlib, sys, zipfile
+          war_path, out_dir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          out_dir.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile(war_path) as zf:
+              for name in zf.namelist():
+                  if name.startswith("WEB-INF/lib/") and name.endswith(".jar"):
+                      target = out_dir / pathlib.Path(name).name
+                      target.write_bytes(zf.read(name))
+          war_path.unlink()
           PY
 
-      - name: Run real --network none offline container smoke test with extracted plugins and exact JAVA_OPTS
+          # Sign using Jenkins's own net.sf.json.JSONObject.writeCanonical
+          java -cp "$WORK/war-libs/*" "${GITHUB_WORKSPACE}/scripts/SignUpdateCenter.java" \
+            "$WORK/update-center-unsigned.json" \
+            "$CA_TMP/leaf.key" \
+            "$CA_TMP/leaf.crt" \
+            "$CA_TMP/ca.crt" \
+            "$WORK/uc-market/www/update-center.json"
+
+          # Keep ONLY the public Root CA certificate; private keys are destroyed by EXIT trap
+          openssl x509 -in "$CA_TMP/ca.crt" -out "$WORK/uc-market/certs/custom-uc-ca.crt"
+          openssl x509 -in "$WORK/uc-market/certs/custom-uc-ca.crt" -noout -subject -issuer -dates -ext basicConstraints
+
+          # Shred and remove private keys immediately (belt-and-suspenders alongside trap)
+          shred -u "$CA_TMP/ca.key" "$CA_TMP/leaf.key" 2>/dev/null || rm -f "$CA_TMP/ca.key" "$CA_TMP/leaf.key"
+          rm -rf "$CA_TMP" "$WORK/war-libs" "$WORK/update-center-unsigned.json"
+          echo "Ephemeral private keys destroyed."
+
+      - name: Package core plugins and private UC market archives, generate SHA256, and run safety audits
         run: |
           set -euo pipefail
-          rm -rf "$WORK/smoke-home"
-          mkdir -p "$WORK/smoke-home/plugins"
-          tar -xzf "$WORK/${PLUGINS_OUT_BASE}.tar.gz" -C "$WORK/smoke-home/plugins" --no-same-owner
-          sudo chown -R 1000:1000 "$WORK/smoke-home"
+          # 1. Core plugins flat archive
+          cd "$WORK/core-plugins-out"
+          shopt -s nullglob
+          core_jpis=( *.jpi )
+          [ "${#core_jpis[@]}" -gt 0 ] || { echo "ERROR: no core .jpi files"; exit 1; }
+          tar --sort=name --owner=1000 --group=1000 --numeric-owner \
+            -czf "$WORK/${CORE_PLUGINS_OUT_BASE}.tar.gz" "${core_jpis[@]}"
 
-          JAVA_OPTS_EXACT='-Xmx2g -Xms1g -Djenkins.install.runSetupWizard=true -Dhudson.model.DirectoryBrowserSupport.CSP="sandbox allow-scripts; default-src '\''self'\''; style-src '\''self'\'' '\''unsafe-inline'\''; script-src '\''self'\'' '\''unsafe-inline'\'' '\''unsafe-eval'\''; img-src '\''self'\'' data:;"'
+          # 2. Private UC market archive (www/ + certs/custom-uc-ca.crt, zero private keys)
+          cd "$WORK/uc-market"
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            -czf "$WORK/${UC_MARKET_OUT_BASE}.tar.gz" www certs
 
-          docker rm -f jenkins-smoke >/dev/null 2>&1 || true
-          trap 'docker rm -f jenkins-smoke >/dev/null 2>&1 || true' EXIT
+          cd "$WORK"
+          gzip -t "${CORE_PLUGINS_OUT_BASE}.tar.gz"
+          gzip -t "${UC_MARKET_OUT_BASE}.tar.gz"
+          sha256sum "${CORE_PLUGINS_OUT_BASE}.tar.gz" > "${CORE_PLUGINS_OUT_BASE}.sha256"
+          sha256sum "${UC_MARKET_OUT_BASE}.tar.gz" > "${UC_MARKET_OUT_BASE}.sha256"
+          cat "${CORE_PLUGINS_OUT_BASE}.sha256" "${UC_MARKET_OUT_BASE}.sha256"
+
+          python3 - "$WORK/${CORE_PLUGINS_OUT_BASE}.tar.gz" "$WORK/${UC_MARKET_OUT_BASE}.tar.gz" \
+            "${GITHUB_WORKSPACE}/configs/jenkins-plugins-core.txt" "${GITHUB_WORKSPACE}/configs/jenkins-plugins.txt" <<'PY'
+          import pathlib, sys, tarfile
+
+          core_tar, uc_tar, core_list_path, full_list_path = sys.argv[1:5]
+          core_roots = [l.split("#", 1)[0].strip() for l in pathlib.Path(core_list_path).read_text().splitlines() if l.split("#", 1)[0].strip()]
+          full_roots = [l.split("#", 1)[0].strip() for l in pathlib.Path(full_list_path).read_text().splitlines() if l.split("#", 1)[0].strip()]
+
+          # Audit core plugins tar
+          core_names = []
+          with tarfile.open(core_tar, "r:gz") as tf:
+              for m in tf.getmembers():
+                  assert m.isfile(), f"Non-regular file in core tar: {m.name}"
+                  assert not m.name.startswith("/") and ".." not in m.name.split("/") and "/" not in m.name
+                  assert m.name.endswith(".jpi") and m.size > 0
+                  assert not m.name.endswith(".key")
+                  core_names.append(m.name)
+          missing_core = [f"{p}.jpi" for p in core_roots if f"{p}.jpi" not in core_names]
+          assert not missing_core, f"Missing core roots: {missing_core}"
+
+          # Audit UC market tar
+          uc_files = []
+          uc_jpis = []
+          with tarfile.open(uc_tar, "r:gz") as tf:
+              for m in tf.getmembers():
+                  name = m.name.removeprefix("./")
+                  assert not name.startswith("/") and ".." not in name.split("/"), f"Unsafe path: {name}"
+                  assert not m.issym() and not m.islnk(), f"Link not allowed in UC tar: {name}"
+                  assert not name.lower().endswith(".key"), f"FORBIDDEN PRIVATE KEY in UC tar: {name}"
+                  assert not name.lower().endswith(".pem"), f"Unexpected PEM file in UC tar: {name}"
+                  if m.isfile():
+                      assert m.size > 0, f"Empty file in UC tar: {name}"
+                      uc_files.append(name)
+                      if name.startswith("www/plugins/") and name.endswith(".jpi"):
+                          uc_jpis.append(pathlib.Path(name).name)
+                          assert name.count("/") == 2, f"Nested plugin path: {name}"
+                      else:
+                          assert name in ("www/update-center.json", "certs/custom-uc-ca.crt"), f"Unexpected file in UC tar: {name}"
+                  elif not m.isdir():
+                      raise AssertionError(f"Unsupported entry type in UC tar: {name} ({m.type})")
+
+          assert "www/update-center.json" in uc_files
+          assert "certs/custom-uc-ca.crt" in uc_files
+          missing_full = [f"{p}.jpi" for p in full_roots if f"{p}.jpi" not in uc_jpis]
+          assert not missing_full, f"Missing full roots in UC tar: {missing_full}"
+
+          # Verify JSONP content inside UC tar matches bundled plugin IDs strictly
+          import json
+          with tarfile.open(uc_tar, "r:gz") as tf:
+              uc_member = next(m for m in tf.getmembers() if m.name.removeprefix("./") == "www/update-center.json")
+              uc_text = tf.extractfile(uc_member).read().decode("utf-8").strip()
+          assert uc_text.startswith("updateCenter.post(") and uc_text.endswith(");"), "UC JSONP wrapper invalid"
+          uc_obj = json.loads(uc_text[len("updateCenter.post("):-2])
+          bundled_ids = {p[:-4] for p in uc_jpis}
+          assert set(uc_obj["plugins"].keys()) == bundled_ids, "UC plugins keys mismatch bundled .jpi set"
+          assert uc_obj["connectionCheckUrl"] == "http://jenkins-uc/healthz"
+          assert "updates.jenkins.io" not in uc_obj["core"]["url"]
+          assert "signature" in uc_obj and len(uc_obj["signature"]["certificates"]) == 2
+          print(f"Audit OK: core={len(core_names)} .jpi, uc_market={len(uc_jpis)} .jpi + update-center.json + custom-uc-ca.crt (0 keys, 0 symlinks).")
+          PY
+
+      - name: Run dual-container air-gapped (--internal) smoke test with signature verification and on-demand plugin install
+        run: |
+          set -euo pipefail
+          SMOKE_NET="jenkins-uc-smoke"
+          SMOKE_HOME="$WORK/smoke-home"
+          SMOKE_UC_DIR="$WORK/smoke-uc"
+          rm -rf "$SMOKE_HOME" "$SMOKE_UC_DIR"
+          mkdir -p "$SMOKE_HOME/plugins" "$SMOKE_HOME/update-center-rootCAs" "$SMOKE_HOME/init.groovy.d" "$SMOKE_UC_DIR"
+
+          tar -xzf "$WORK/${CORE_PLUGINS_OUT_BASE}.tar.gz" -C "$SMOKE_HOME/plugins" --no-same-owner
+          tar -xzf "$WORK/${UC_MARKET_OUT_BASE}.tar.gz" -C "$SMOKE_UC_DIR" --no-same-owner
+          cp "$SMOKE_UC_DIR/certs/custom-uc-ca.crt" "$SMOKE_HOME/update-center-rootCAs/custom-uc-ca.crt"
+
+          cat > "$SMOKE_HOME/hudson.model.UpdateCenter.xml" <<'EOF'
+          <?xml version='1.1' encoding='UTF-8'?>
+          <sites>
+            <site>
+              <id>default</id>
+              <url>http://jenkins-uc/update-center.json</url>
+            </site>
+          </sites>
+          EOF
+
+          # Phase 1 Groovy script: wait for COMPLETED on background thread, verify signature via real Jenkins UpdateSite,
+          # then install gitlab-branch-source (plus 3 missing deps)
+          cat > "$SMOKE_HOME/init.groovy.d/99-uc-smoke.groovy" <<'EOF'
+          import hudson.init.InitMilestone
+          import hudson.util.FormValidation
+          import jenkins.model.Jenkins
+          import java.util.concurrent.TimeUnit
+
+          def j = Jenkins.get()
+          def marker = new File(j.root, ".uc-smoke-phase1-done")
+          if (marker.exists()) {
+              println "[UC-SMOKE] Phase 1 already completed, skipping."
+              return
+          }
+
+          Thread.start("uc-smoke-runner") {
+              try {
+                  def deadline = System.currentTimeMillis() + 180_000L
+                  while (Jenkins.get().initLevel != InitMilestone.COMPLETED) {
+                      if (System.currentTimeMillis() > deadline) {
+                          throw new IllegalStateException("[UC-SMOKE] Timed out waiting for InitMilestone.COMPLETED")
+                      }
+                      Thread.sleep(1000L)
+                  }
+
+                  def uc = Jenkins.get().updateCenter
+                  def site = uc.getById("default")
+                  if (site == null) {
+                      throw new IllegalStateException("[UC-SMOKE] default UpdateSite is null")
+                  }
+                  println "[UC-SMOKE] Checking UpdateSite URL: " + site.getUrl()
+                  def fv = site.updateDirectlyNow(false)
+                  println "[UC-SMOKE] updateDirectlyNow result: kind=${fv.kind} message=${fv.message}"
+                  if (fv.kind != FormValidation.Kind.OK) {
+                      throw new IllegalStateException("[UC-SMOKE] UpdateSite verification failed (expected OK): ${fv.kind} ${fv.message}")
+                  }
+
+                  def targetPluginId = "gitlab-branch-source"
+                  def plugin = site.getPlugin(targetPluginId)
+                  if (plugin == null) {
+                      throw new IllegalStateException("[UC-SMOKE] Plugin '${targetPluginId}' not found in private update center")
+                  }
+                  println "[UC-SMOKE] Found ${targetPluginId} version=${plugin.version} url=${plugin.url}"
+                  if (!plugin.url.startsWith("http://jenkins-uc/plugins/")) {
+                      throw new IllegalStateException("[UC-SMOKE] Unexpected plugin URL: ${plugin.url}")
+                  }
+
+                  def future = plugin.deploy(true)
+                  def job = future.get(180, TimeUnit.SECONDS)
+                  def status = job.getStatus()
+                  println "[UC-SMOKE] deploy(${targetPluginId}) status=${status}"
+                  if (status.getClass().getSimpleName() != "Success") {
+                      throw new IllegalStateException("[UC-SMOKE] Plugin install did not succeed: ${status}")
+                  }
+
+                  marker.text = "OK\n"
+                  println "[UC-SMOKE] PHASE1_SUCCESS"
+              } catch (Throwable t) {
+                  def failMarker = new File(Jenkins.get().root, ".uc-smoke-phase1-failed")
+                  failMarker.text = t.toString() + "\n"
+                  System.err.println("[UC-SMOKE] PHASE1_FAILED: " + t)
+                  t.printStackTrace(System.err)
+              }
+          }
+          EOF
+
+          sudo chown -R 1000:1000 "$SMOKE_HOME"
+
+          JAVA_OPTS_EXACT='-Xmx2g -Xms1g -Djenkins.install.runSetupWizard=true -Dhudson.model.DirectoryBrowserSupport.CSP="default-src '\''self'\''; script-src '\''self'\'' '\''unsafe-inline'\'' '\''unsafe-eval'\''; style-src '\''self'\'' '\''unsafe-inline'\''; img-src '\''self'\'' data: blob:; font-src '\''self'\'' data:;"'
+
+          cleanup_smoke() {
+            docker rm -f jenkins-smoke jenkins-uc >/dev/null 2>&1 || true
+            docker network rm "$SMOKE_NET" >/dev/null 2>&1 || true
+          }
+          cleanup_smoke
+          trap cleanup_smoke EXIT
+
+          docker network create --internal "$SMOKE_NET"
+
+          docker run -d \
+            --name jenkins-uc \
+            --network "$SMOKE_NET" \
+            --memory 128m \
+            -v "$SMOKE_UC_DIR/www:/usr/share/nginx/html:ro" \
+            -v "${GITHUB_WORKSPACE}/configs/jenkins-nginx-uc.conf:/etc/nginx/conf.d/default.conf:ro" \
+            --health-cmd "wget -q -O /dev/null http://127.0.0.1/healthz" \
+            --health-interval 5s \
+            --health-timeout 3s \
+            --health-retries 10 \
+            "$NGINX_IMAGE"
+
+          echo "Waiting for jenkins-uc healthy..."
+          uc_healthy=0
+          for i in $(seq 1 30); do
+            st="$(docker inspect -f '{{.State.Health.Status}}' jenkins-uc 2>/dev/null || true)"
+            if [ "$st" = "healthy" ]; then
+              uc_healthy=1
+              break
+            fi
+            sleep 1
+          done
+          test "$uc_healthy" -eq 1 || { docker logs jenkins-uc; exit 1; }
+
+          # Verify nginx routes and headers from inside jenkins-uc
+          docker exec jenkins-uc sh -eu -c '
+            wget -qO- http://127.0.0.1/healthz | grep -qx "ok"
+            hdrs="$(wget -S -O /dev/null http://127.0.0.1/update-center.json 2>&1)"
+            echo "$hdrs"
+            echo "$hdrs" | grep -qi "Content-Type: application/javascript; charset=utf-8"
+            echo "$hdrs" | grep -qi "Cache-Control: no-store"
+            if wget -qO /dev/null http://127.0.0.1/nonexistent 2>/dev/null; then
+              echo "ERROR: expected 404 on /nonexistent"; exit 1
+            fi
+            if wget -qO /dev/null http://127.0.0.1/plugins/ 2>/dev/null; then
+              echo "ERROR: expected 404 on /plugins/ (autoindex off)"; exit 1
+            fi
+          '
 
           docker run -d \
             --name jenkins-smoke \
-            --network none \
+            --network "$SMOKE_NET" \
+            --memory 4g \
             -e TZ=Asia/Shanghai \
             -e "JAVA_OPTS=${JAVA_OPTS_EXACT}" \
-            -v "$WORK/smoke-home:/var/jenkins_home" \
+            -v "$SMOKE_HOME:/var/jenkins_home" \
             "$JENKINS_IMAGE"
 
-          ready=0
-          for i in $(seq 1 120); do
-            if ! docker inspect -f '{{.State.Running}}' jenkins-smoke 2>/dev/null | grep -q '^true$'; then
-              echo "ERROR: jenkins-smoke container exited unexpectedly!"
-              docker logs jenkins-smoke || true
+          wait_jenkins_ready() {
+            local label="$1"
+            local ok=0
+            for i in $(seq 1 120); do
+              if ! docker inspect -f '{{.State.Running}}' jenkins-smoke 2>/dev/null | grep -q '^true$'; then
+                echo "ERROR: jenkins-smoke exited unexpectedly during ${label}!"
+                docker logs jenkins-smoke 2>&1 || true
+                exit 1
+              fi
+              if docker logs jenkins-smoke 2>&1 | grep -q "Jenkins is fully up and running"; then
+                code="$(docker exec jenkins-smoke curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/login || true)"
+                if [ "$code" = "200" ]; then
+                  ok=1
+                  echo "[${label}] Jenkins ready after $((i * 2))s (HTTP $code)"
+                  break
+                fi
+              fi
+              sleep 2
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "ERROR: Jenkins did not become ready during ${label}"
+              docker logs jenkins-smoke 2>&1 || true
               exit 1
             fi
-            if docker logs jenkins-smoke 2>&1 | grep -q "Jenkins is fully up and running"; then
+          }
+
+          wait_jenkins_ready "phase1-boot"
+
+          echo "=== Wait for Phase 1 UC verification & gitlab-branch-source install ==="
+          p1_ok=0
+          for i in $(seq 1 120); do
+            if docker exec jenkins-smoke test -f /var/jenkins_home/.uc-smoke-phase1-failed; then
+              echo "=== Phase 1 FAILURE details ==="
+              docker exec jenkins-smoke cat /var/jenkins_home/.uc-smoke-phase1-failed || true
+              docker logs jenkins-smoke 2>&1
+              exit 1
+            fi
+            if docker exec jenkins-smoke test -f /var/jenkins_home/.uc-smoke-phase1-done; then
+              p1_ok=1
+              break
+            fi
+            sleep 2
+          done
+          echo "=== Phase 1 Jenkins logs ==="
+          docker logs jenkins-smoke 2>&1
+          test "$p1_ok" -eq 1 || { echo "ERROR: Phase 1 UC smoke script did not complete"; exit 1; }
+
+          if docker logs jenkins-smoke 2>&1 | grep -E "Failed to load:|MissingDependencyException|Signature verification failed|noSignatureCheck|is offline"; then
+            echo "ERROR: Unexpected plugin/signature/offline error in Phase 1 logs!"
+            exit 1
+          fi
+
+          echo "=== Verify Phase 1 initial core plugin count vs newly installed .jpi ==="
+          expected_core_count="$(tar -tzf "$WORK/${CORE_PLUGINS_OUT_BASE}.tar.gz" | wc -l)"
+          total_after_install="$(docker exec jenkins-smoke sh -c 'ls -1 /var/jenkins_home/plugins/*.jpi | wc -l')"
+          echo "Core plugins=${expected_core_count}, after installing gitlab-branch-source=${total_after_install}"
+          for dep in gitlab-branch-source gitlab-api handy-uri-templates-2-api oss-symbols-api; do
+            docker exec jenkins-smoke test -s "/var/jenkins_home/plugins/${dep}.jpi"
+            echo "  [OK] downloaded ${dep}.jpi"
+          done
+          test "$total_after_install" -eq $((expected_core_count + 4))
+
+          echo "=== Verify DirectoryBrowserSupport.CSP and absence of noSignatureCheck in Java cmdline ==="
+          docker exec jenkins-smoke bash -euo pipefail -c '
+            found_csp=""
+            has_nosig=0
+            for p in /proc/[0-9]*/cmdline; do
+              [ -r "$p" ] || continue
+              if tr "\0" "\n" < "$p" | grep -q "^-Dhudson.model.DirectoryBrowserSupport.CSP="; then
+                found_csp="$(tr "\0" "\n" < "$p" | grep "^-Dhudson.model.DirectoryBrowserSupport.CSP=")"
+              fi
+              if tr "\0" "\n" < "$p" | grep -qi "noSignatureCheck"; then
+                has_nosig=1
+              fi
+            done
+            echo "CMDLINE_CSP=${found_csp}"
+            expected="-Dhudson.model.DirectoryBrowserSupport.CSP=default-src '\''self'\''; script-src '\''self'\'' '\''unsafe-inline'\'' '\''unsafe-eval'\''; style-src '\''self'\'' '\''unsafe-inline'\''; img-src '\''self'\'' data: blob:; font-src '\''self'\'' data:;"
+            test "$found_csp" = "$expected"
+            test "$has_nosig" -eq 0
+          '
+
+          echo "=== Phase 2: Restart jenkins-smoke and confirm newly installed plugins are unpacked & enabled ==="
+          sudo rm -f "$SMOKE_HOME/init.groovy.d/99-uc-smoke.groovy"
+          docker restart jenkins-smoke
+          sleep 3
+          # Wait until container has written a fresh ready message or login returns 200
+          p2_ok=0
+          for i in $(seq 1 120); do
+            if ! docker inspect -f '{{.State.Running}}' jenkins-smoke 2>/dev/null | grep -q '^true$'; then
+              echo "ERROR: jenkins-smoke exited during phase2 restart!"
+              docker logs --tail=120 jenkins-smoke 2>&1 || true
+              exit 1
+            fi
+            if docker exec jenkins-smoke test -d /var/jenkins_home/plugins/gitlab-branch-source; then
               code="$(docker exec jenkins-smoke curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/login || true)"
               if [ "$code" = "200" ]; then
-                ready=1
-                echo "Jenkins became ready after $((i * 2))s (HTTP $code on /login)."
+                p2_ok=1
+                echo "[phase2-restart] Jenkins ready after $((i * 2))s (HTTP $code)"
                 break
               fi
             fi
             sleep 2
           done
+          test "$p2_ok" -eq 1 || { docker logs --tail=120 jenkins-smoke 2>&1; exit 1; }
 
-          echo "=== Jenkins smoke logs ==="
-          docker logs jenkins-smoke 2>&1
-
-          if [ "$ready" -ne 1 ]; then
-            echo "ERROR: Jenkins did not become ready within 240s"
-            exit 1
-          fi
-
-          if docker logs jenkins-smoke 2>&1 | grep -E "Failed to load:|MissingDependencyException"; then
-            echo "ERROR: Plugin loading failure or MissingDependencyException detected in logs!"
-            exit 1
-          fi
-
-          echo "=== Verify curl -sf http://127.0.0.1:8080/login ==="
-          login_code="$(docker exec jenkins-smoke curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/login)"
-          echo "HTTP status: $login_code"
-          test "$login_code" = "200"
-
-          target_count="$(grep -cve '^[[:space:]]*\(#\|$\)' "$WORK/jenkins-plugins.txt")"
-          echo "=== Verify all ${target_count} target plugins unpacked and loaded ==="
+          for dep in gitlab-branch-source gitlab-api handy-uri-templates-2-api oss-symbols-api; do
+            docker exec jenkins-smoke test -d "/var/jenkins_home/plugins/${dep}"
+            docker exec jenkins-smoke test ! -e "/var/jenkins_home/plugins/${dep}.jpi.disabled"
+            echo "  [OK] ${dep} unpacked & enabled after restart"
+          done
           while IFS= read -r plugin_id; do
+            plugin_id="${plugin_id%%#*}"
+            plugin_id="${plugin_id// /}"
             [ -n "$plugin_id" ] || continue
             docker exec jenkins-smoke test -d "/var/jenkins_home/plugins/${plugin_id}"
             docker exec jenkins-smoke test ! -e "/var/jenkins_home/plugins/${plugin_id}.jpi.disabled"
-            echo "  [OK] ${plugin_id} unpacked & enabled"
-          done < "$WORK/jenkins-plugins.txt"
+          done < "${GITHUB_WORKSPACE}/configs/jenkins-plugins-core.txt"
+          echo "All 10 core roots + 4 newly installed plugins verified enabled after restart."
 
-          echo "=== Verify DirectoryBrowserSupport.CSP in Java process cmdline ==="
-          docker exec jenkins-smoke bash -euo pipefail -c '
-            found=""
-            for p in /proc/[0-9]*/cmdline; do
-              [ -r "$p" ] || continue
-              if tr "\0" "\n" < "$p" | grep -q "^-Dhudson.model.DirectoryBrowserSupport.CSP="; then
-                found="$(tr "\0" "\n" < "$p" | grep "^-Dhudson.model.DirectoryBrowserSupport.CSP=")"
-                break
-              fi
-            done
-            echo "CMDLINE_CSP=${found}"
-            expected="-Dhudson.model.DirectoryBrowserSupport.CSP=sandbox allow-scripts; default-src '\''self'\''; style-src '\''self'\'' '\''unsafe-inline'\''; script-src '\''self'\'' '\''unsafe-inline'\'' '\''unsafe-eval'\''; img-src '\''self'\'' data:;"
-            test "$found" = "$expected"
-          '
+          if docker logs jenkins-smoke 2>&1 | grep -E "Failed to load:|MissingDependencyException|Signature verification failed|noSignatureCheck"; then
+            echo "ERROR: Unexpected plugin/signature error after Phase 2 restart!"
+            exit 1
+          fi
+
+          echo "=== Phase 2 nginx access logs ==="
+          docker logs jenkins-uc 2>&1
+          docker logs jenkins-uc 2>&1 | grep -F 'GET /update-center.json' | grep -F ' 200 '
+          for dep in gitlab-branch-source gitlab-api handy-uri-templates-2-api oss-symbols-api; do
+            docker logs jenkins-uc 2>&1 | grep -F "GET /plugins/${dep}.jpi" | grep -F ' 200 '
+          done
 
       - name: Create Release and upload offline assets
         env:
@@ -471,9 +789,10 @@ jobs:
         run: |
           set -euo pipefail
           cd "$WORK"
-          PLUGIN_COUNT="$(tar -tzf "${PLUGINS_OUT_BASE}.tar.gz" | wc -l)"
-          REL_TITLE="Jenkins LTS (${JENKINS_IMAGE}) + Agent + ${PLUGIN_COUNT} Plugins Offline (linux/amd64)"
-          REL_NOTES="Verified single-platform linux/amd64 docker-archive for ${JENKINS_IMAGE} + ${AGENT_IMAGE} and ${PLUGIN_COUNT} offline *.jpi plugins (smoke-tested with --network none). Verify with ${IMAGES_OUT_BASE}.sha256 and ${PLUGINS_OUT_BASE}.sha256."
+          CORE_COUNT="$(tar -tzf "${CORE_PLUGINS_OUT_BASE}.tar.gz" | wc -l)"
+          MARKET_COUNT="$(tar -tzf "${UC_MARKET_OUT_BASE}.tar.gz" | grep -cE '^(\./)?www/plugins/[^/]+\.jpi$')"
+          REL_TITLE="Jenkins LTS (${JENKINS_IMAGE}) + Nginx UC + ${CORE_COUNT} Core / ${MARKET_COUNT} Market Plugins Offline (linux/amd64)"
+          REL_NOTES="Verified single-platform linux/amd64 docker-archive (${JENKINS_IMAGE} + ${AGENT_IMAGE} + ${NGINX_IMAGE}), ${CORE_COUNT} core preinstalled *.jpi plugins, and self-signed private update center (${MARKET_COUNT} *.jpi plugins + custom-uc-ca.crt, zero private keys). Smoke-tested in Docker --internal network with real Jenkins signature validation and on-demand gitlab-branch-source (+3 deps) install."
           if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
             gh release edit "$TAG" -R "${{ github.repository }}" \
               --title "$REL_TITLE" \
@@ -486,5 +805,7 @@ jobs:
           gh release upload "$TAG" -R "${{ github.repository }}" --clobber \
             "${IMAGES_OUT_BASE}.tar.gz" \
             "${IMAGES_OUT_BASE}.sha256" \
-            "${PLUGINS_OUT_BASE}.tar.gz" \
-            "${PLUGINS_OUT_BASE}.sha256"
+            "${CORE_PLUGINS_OUT_BASE}.tar.gz" \
+            "${CORE_PLUGINS_OUT_BASE}.sha256" \
+            "${UC_MARKET_OUT_BASE}.tar.gz" \
+            "${UC_MARKET_OUT_BASE}.sha256"

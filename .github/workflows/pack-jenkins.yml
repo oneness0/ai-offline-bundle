@@ -1,0 +1,438 @@
+name: Pack Jenkins LTS and Offline Plugins (linux/amd64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish archives'
+        default: 'jenkins-20261231'
+      jenkins_image:
+        description: 'Jenkins LTS image'
+        default: 'jenkins/jenkins:2.580.3-lts-jdk21'
+      agent_image:
+        description: 'Jenkins inbound-agent image'
+        default: 'jenkins/inbound-agent:3398.v6017b_7079644-2-jdk21'
+      images_out_base:
+        description: 'Output image archive base name (without .tar.gz)'
+        default: 'jenkins-lts-offline'
+      plugins_out_base:
+        description: 'Output plugins archive base name (without .tar.gz)'
+        default: 'jenkins-plugins-offline'
+
+permissions:
+  contents: write
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TAG: ${{ inputs.tag || 'jenkins-20261231' }}
+      JENKINS_IMAGE: ${{ inputs.jenkins_image || 'jenkins/jenkins:2.580.3-lts-jdk21' }}
+      AGENT_IMAGE: ${{ inputs.agent_image || 'jenkins/inbound-agent:3398.v6017b_7079644-2-jdk21' }}
+      IMAGES_OUT_BASE: ${{ inputs.images_out_base || 'jenkins-lts-offline' }}
+      PLUGINS_OUT_BASE: ${{ inputs.plugins_out_base || 'jenkins-plugins-offline' }}
+      WORK: /tmp/jenkins-work
+
+    steps:
+      - name: Check tool versions and inspect upstream raw manifests
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/parts" "$WORK/plugins-out" "$WORK/smoke-home/plugins"
+          skopeo --version
+          docker version --format 'Client={{.Client.Version}} Server={{.Server.Version}} API={{.Server.APIVersion}}'
+          for img in "$JENKINS_IMAGE" "$AGENT_IMAGE"; do
+            echo "=== Raw manifest: $img ==="
+            skopeo inspect --raw "docker://${img}" | jq .
+          done
+
+      - name: Export pure single-platform linux/amd64 docker-archives via skopeo
+        run: |
+          set -euo pipefail
+          skopeo copy --override-os linux --override-arch amd64 \
+            "docker://${JENKINS_IMAGE}" \
+            "docker-archive:${WORK}/parts/jenkins.tar:${JENKINS_IMAGE}"
+          skopeo copy --override-os linux --override-arch amd64 \
+            "docker://${AGENT_IMAGE}" \
+            "docker-archive:${WORK}/parts/agent.tar:${AGENT_IMAGE}"
+          ls -lh "$WORK/parts/"
+
+      - name: Merge single-platform docker-archives into one tar (preserving symlinks)
+        run: |
+          set -euo pipefail
+          OUTTAR="$WORK/${IMAGES_OUT_BASE}.tar"
+          python3 - "$OUTTAR" "$WORK/parts/jenkins.tar" "$WORK/parts/agent.tar" <<'PY'
+          import copy, io, json, sys, tarfile
+
+          out_path = sys.argv[1]
+          part_paths = sys.argv[2:]
+
+          merged_manifest = []
+          merged_repos = {}
+          written = {}
+
+          with tarfile.open(out_path, "w") as out_tf:
+              for p in part_paths:
+                  with tarfile.open(p, "r") as in_tf:
+                      for m in in_tf.getmembers():
+                          name = m.name.removeprefix("./")
+                          if name == "manifest.json":
+                              data = json.load(in_tf.extractfile(m))
+                              merged_manifest.extend(data)
+                              continue
+                          if name == "repositories":
+                              data = json.load(in_tf.extractfile(m))
+                              for repo, tags in data.items():
+                                  merged_repos.setdefault(repo, {}).update(tags)
+                              continue
+                          sig = (m.type, m.size, m.linkname)
+                          if name in written:
+                              if written[name] != sig:
+                                  raise RuntimeError(f"Collision on {name}: {written[name]} vs {sig}")
+                              continue
+                          fobj = in_tf.extractfile(m) if m.isfile() else None
+                          info = copy.copy(m)
+                          info.name = name
+                          out_tf.addfile(info, fobj)
+                          written[name] = sig
+
+              mf_bytes = json.dumps(merged_manifest, indent=2).encode("utf-8")
+              mf_info = tarfile.TarInfo(name="manifest.json")
+              mf_info.size = len(mf_bytes)
+              mf_info.mode = 0o644
+              out_tf.addfile(mf_info, io.BytesIO(mf_bytes))
+
+              if merged_repos:
+                  rp_bytes = json.dumps(merged_repos, indent=2).encode("utf-8")
+                  rp_info = tarfile.TarInfo(name="repositories")
+                  rp_info.size = len(rp_bytes)
+                  rp_info.mode = 0o644
+                  out_tf.addfile(rp_info, io.BytesIO(rp_bytes))
+
+          print(f"Merged {len(part_paths)} archives -> {out_path} ({len(merged_manifest)} images)")
+          PY
+          ls -lh "$OUTTAR"
+
+      - name: Verify tar structure (manifest.json / index.json / blob sizes > 10MB)
+        run: |
+          set -euo pipefail
+          OUTTAR="$WORK/${IMAGES_OUT_BASE}.tar"
+          python3 - "$OUTTAR" "$JENKINS_IMAGE" "$AGENT_IMAGE" <<'PY'
+          import json, sys, tarfile
+
+          tar_path, expected_imgs = sys.argv[1], set(sys.argv[2:])
+          with tarfile.open(tar_path, "r") as tf:
+              members = {m.name.removeprefix("./"): m for m in tf.getmembers()}
+              print(f"Total tar entries: {len(members)}")
+
+              assert "manifest.json" in members, "manifest.json missing from tar!"
+              mf = json.load(tf.extractfile(members["manifest.json"]))
+              print("=== manifest.json ===")
+              print(json.dumps(mf, indent=2))
+              found_tags = set()
+              def norm_tag(t):
+                  if t.startswith("docker.io/library/"):
+                      return t.removeprefix("docker.io/library/")
+                  if t.startswith("docker.io/"):
+                      return t.removeprefix("docker.io/")
+                  return t
+              for entry in mf:
+                  tags = entry.get("RepoTags") or []
+                  found_tags.update(norm_tag(t) for t in tags)
+                  layers = entry.get("Layers") or []
+                  assert len(layers) > 0, f"Empty layers in manifest entry for {tags}"
+                  layer_bytes = 0
+                  for l in layers:
+                      ln = l.removeprefix("./")
+                      assert ln in members, f"Layer {ln} missing from tar!"
+                      layer_bytes += members[ln].size
+                  cfg_name = entry["Config"].removeprefix("./")
+                  assert cfg_name in members, f"Config {cfg_name} missing from tar!"
+                  cfg = json.load(tf.extractfile(members[cfg_name]))
+                  c_os = cfg.get("os")
+                  c_arch = cfg.get("architecture")
+                  print(f"MANIFEST ENTRY {tags}: os={c_os} arch={c_arch} layers={len(layers)} total_layer_bytes={layer_bytes} ({layer_bytes/1048576:.2f} MiB)")
+                  assert c_os == "linux", f"{tags}: config os={c_os}"
+                  assert c_arch == "amd64", f"{tags}: config arch={c_arch}"
+                  assert layer_bytes > 10 * 1024 * 1024, f"{tags}: layer bytes too small ({layer_bytes})"
+              missing = {norm_tag(t) for t in expected_imgs} - found_tags
+              assert not missing, f"Missing expected tags in manifest.json: {missing}"
+
+              if "index.json" in members:
+                  idx = json.load(tf.extractfile(members["index.json"]))
+                  print("=== index.json ===")
+                  print(json.dumps(idx, indent=2))
+                  for d in idx.get("manifests", []):
+                      plat = d.get("platform") or {}
+                      ann = d.get("annotations") or {}
+                      assert plat.get("architecture") != "unknown", f"Attestation/unknown arch manifest found in index.json: {d}"
+                      assert "vnd.docker.reference.type" not in ann, f"Attestation reference manifest found in index.json: {d}"
+          PY
+
+      - name: Verify clean docker rmi + docker load + inspect + runtime metadata
+        run: |
+          set -euo pipefail
+          OUTTAR="$WORK/${IMAGES_OUT_BASE}.tar"
+          docker rmi -f "$JENKINS_IMAGE" "$AGENT_IMAGE" >/dev/null 2>&1 || true
+          if docker image inspect "$JENKINS_IMAGE" >/dev/null 2>&1 || docker image inspect "$AGENT_IMAGE" >/dev/null 2>&1; then
+            echo "ERROR: images still present before load"
+            exit 1
+          fi
+          docker load -i "$OUTTAR"
+          python3 - <<'PY'
+          import json, os, subprocess
+          imgs = [os.environ["JENKINS_IMAGE"], os.environ["AGENT_IMAGE"]]
+          for img in imgs:
+              out = subprocess.check_output(["docker", "image", "inspect", img], text=True)
+              data = json.loads(out)[0]
+              os_name = data.get("Os")
+              arch = data.get("Architecture")
+              size = int(data.get("Size") or 0)
+              layers = (data.get("RootFS") or {}).get("Layers") or []
+              img_id = data.get("Id")
+              cfg = data.get("Config") or {}
+              print(f"POST-LOAD CHECK {img}: Id={img_id} Os={os_name} Arch={arch} Size={size} ({size/1048576:.2f} MiB) Layers={len(layers)}")
+              print(f"  User={cfg.get('User')!r} ExposedPorts={list((cfg.get('ExposedPorts') or {}).keys())} Volumes={list((cfg.get('Volumes') or {}).keys())}")
+              print(f"  Entrypoint={cfg.get('Entrypoint')} Cmd={cfg.get('Cmd')}")
+              assert os_name == "linux", f"{img}: unexpected Os={os_name}"
+              assert arch == "amd64", f"{img}: unexpected Arch={arch}"
+              assert size > 10 * 1024 * 1024, f"{img}: size too small ({size} bytes)"
+              assert len(layers) > 0, f"{img}: empty RootFS.Layers"
+          PY
+
+      - name: Smoke-push loaded images to local registry:2 and verify manifests
+        run: |
+          set -euo pipefail
+          docker run -d --name test-reg -p 127.0.0.1:5000:5000 registry:2
+          trap 'docker rm -f test-reg >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 15); do
+            if curl -sf http://127.0.0.1:5000/v2/ >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          JENKINS_TAG="${JENKINS_IMAGE##*:}"
+          AGENT_TAG="${AGENT_IMAGE##*:}"
+          for pair in \
+            "${JENKINS_IMAGE}|platform/jenkins:${JENKINS_TAG}" \
+            "${AGENT_IMAGE}|platform/inbound-agent:${AGENT_TAG}"; do
+            src="${pair%%|*}"
+            dst="${pair##*|}"
+            docker tag "$src" "127.0.0.1:5000/${dst}"
+            docker push "127.0.0.1:5000/${dst}"
+          done
+          python3 - "$JENKINS_TAG" "$AGENT_TAG" <<'PY'
+          import json, sys, urllib.request
+          accept = ", ".join([
+              "application/vnd.docker.distribution.manifest.v2+json",
+              "application/vnd.oci.image.manifest.v1+json",
+              "application/vnd.docker.distribution.manifest.list.v2+json",
+              "application/vnd.oci.image.index.v1+json",
+          ])
+          targets = [
+              ("platform/jenkins", sys.argv[1]),
+              ("platform/inbound-agent", sys.argv[2]),
+          ]
+          for repo, tag in targets:
+              url = f"http://127.0.0.1:5000/v2/{repo}/manifests/{tag}"
+              req = urllib.request.Request(url, headers={"Accept": accept})
+              with urllib.request.urlopen(req) as resp:
+                  ctype = resp.headers.get("Content-Type", "")
+                  digest = resp.headers.get("Docker-Content-Digest", "")
+                  body = json.loads(resp.read().decode())
+              print(f"REGISTRY CHECK {repo}:{tag}: Content-Type={ctype} Digest={digest} schema={body.get('schemaVersion')} mediaType={body.get('mediaType')}")
+              if "manifests" in body:
+                  raise AssertionError(f"Expected single-platform manifest, got index: {json.dumps(body, indent=2)}")
+              layers = body.get("layers") or []
+              total_compressed = sum(int(l.get("size") or 0) for l in layers)
+              print(f"  layers={len(layers)} total_compressed_bytes={total_compressed} ({total_compressed/1048576:.2f} MiB)")
+              assert len(layers) > 0 and total_compressed > 10 * 1024 * 1024
+              cfg_digest = body["config"]["digest"]
+              cfg_url = f"http://127.0.0.1:5000/v2/{repo}/blobs/{cfg_digest}"
+              with urllib.request.urlopen(cfg_url) as resp:
+                  cfg = json.loads(resp.read().decode())
+              print(f"  config os={cfg.get('os')} arch={cfg.get('architecture')}")
+              assert cfg.get("os") == "linux" and cfg.get("architecture") == "amd64"
+          PY
+
+      - name: Compress images archive and generate SHA256
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          gzip -9 -c "${IMAGES_OUT_BASE}.tar" > "${IMAGES_OUT_BASE}.tar.gz"
+          sha256sum "${IMAGES_OUT_BASE}.tar.gz" > "${IMAGES_OUT_BASE}.sha256"
+          ls -lh "${IMAGES_OUT_BASE}.tar" "${IMAGES_OUT_BASE}.tar.gz" "${IMAGES_OUT_BASE}.sha256"
+          cat "${IMAGES_OUT_BASE}.sha256"
+
+      - name: Resolve and download all transitive Jenkins plugins via jenkins-plugin-cli
+        run: |
+          set -euo pipefail
+          cat <<'EOF' > "$WORK/jenkins-plugins.txt"
+          git
+          gitlab-plugin
+          workflow-aggregator
+          kubernetes
+          credentials
+          credentials-binding
+          sonar
+          htmlpublisher
+          localization-zh-cn
+          nodejs
+          timestamper
+          ansicolor
+          dark-theme
+          EOF
+          chmod 777 "$WORK/plugins-out"
+          docker run --rm \
+            -v "$WORK/jenkins-plugins.txt:/tmp/plugins.txt:ro" \
+            -v "$WORK/plugins-out:/out/plugins" \
+            --entrypoint jenkins-plugin-cli \
+            "$JENKINS_IMAGE" \
+            --war /usr/share/jenkins/jenkins.war \
+            --plugin-download-directory /out/plugins \
+            --plugin-file /tmp/plugins.txt \
+            --verbose
+          echo "=== Downloaded plugin files ==="
+          ls -lh "$WORK/plugins-out"
+          echo "Total downloaded files: $(find "$WORK/plugins-out" -maxdepth 1 -type f | wc -l)"
+
+      - name: Package flat *.jpi plugins archive, generate SHA256, and verify contents
+        run: |
+          set -euo pipefail
+          cd "$WORK/plugins-out"
+          shopt -s nullglob
+          jpis=( *.jpi )
+          if [ "${#jpis[@]}" -eq 0 ]; then
+            echo "ERROR: No .jpi files found in $WORK/plugins-out"
+            exit 1
+          fi
+          tar --sort=name --owner=1000 --group=1000 --numeric-owner \
+            -czf "$WORK/${PLUGINS_OUT_BASE}.tar.gz" "${jpis[@]}"
+          cd "$WORK"
+          gzip -t "${PLUGINS_OUT_BASE}.tar.gz"
+          sha256sum "${PLUGINS_OUT_BASE}.tar.gz" > "${PLUGINS_OUT_BASE}.sha256"
+          cat "${PLUGINS_OUT_BASE}.sha256"
+
+          python3 - "$WORK/${PLUGINS_OUT_BASE}.tar.gz" "$WORK/jenkins-plugins.txt" <<'PY'
+          import pathlib, sys, tarfile
+
+          tar_path = sys.argv[1]
+          plugins_file = sys.argv[2]
+          required = [
+              line.strip()
+              for line in pathlib.Path(plugins_file).read_text(encoding="utf-8").splitlines()
+              if line.strip() and not line.strip().startswith("#")
+          ]
+
+          names = []
+          with tarfile.open(tar_path, "r:gz") as tf:
+              for m in tf.getmembers():
+                  assert m.isfile(), f"Non-regular file entry in plugins tar: {m.name} (type={m.type})"
+                  assert not m.name.startswith("/"), f"Absolute path in plugins tar: {m.name}"
+                  assert ".." not in m.name.split("/"), f"Path traversal entry in plugins tar: {m.name}"
+                  assert "/" not in m.name, f"Non-flat entry in plugins tar: {m.name}"
+                  assert m.name.endswith(".jpi"), f"Unexpected non-.jpi entry in plugins tar: {m.name}"
+                  assert m.size > 0, f"Empty .jpi file in plugins tar: {m.name}"
+                  names.append(m.name)
+
+          missing = [f"{p}.jpi" for p in required if f"{p}.jpi" not in names]
+          assert not missing, f"Missing target plugins in archive: {missing}"
+          print(f"Verified {len(names)} flat *.jpi entries in {tar_path}; all {len(required)} target plugins present.")
+          PY
+
+      - name: Run real --network none offline container smoke test with extracted plugins and exact JAVA_OPTS
+        run: |
+          set -euo pipefail
+          rm -rf "$WORK/smoke-home"
+          mkdir -p "$WORK/smoke-home/plugins"
+          tar -xzf "$WORK/${PLUGINS_OUT_BASE}.tar.gz" -C "$WORK/smoke-home/plugins" --no-same-owner
+          sudo chown -R 1000:1000 "$WORK/smoke-home"
+
+          JAVA_OPTS_EXACT='-Xmx2g -Xms1g -Djenkins.install.runSetupWizard=true -Dhudson.model.DirectoryBrowserSupport.CSP="sandbox allow-scripts; default-src '\''self'\''; style-src '\''self'\'' '\''unsafe-inline'\''; script-src '\''self'\'' '\''unsafe-inline'\'' '\''unsafe-eval'\''; img-src '\''self'\'' data:;"'
+
+          docker rm -f jenkins-smoke >/dev/null 2>&1 || true
+          trap 'docker rm -f jenkins-smoke >/dev/null 2>&1 || true' EXIT
+
+          docker run -d \
+            --name jenkins-smoke \
+            --network none \
+            -e TZ=Asia/Shanghai \
+            -e "JAVA_OPTS=${JAVA_OPTS_EXACT}" \
+            -v "$WORK/smoke-home:/var/jenkins_home" \
+            "$JENKINS_IMAGE"
+
+          ready=0
+          for i in $(seq 1 90); do
+            if ! docker inspect -f '{{.State.Running}}' jenkins-smoke 2>/dev/null | grep -q '^true$'; then
+              echo "ERROR: jenkins-smoke container exited unexpectedly!"
+              docker logs jenkins-smoke || true
+              exit 1
+            fi
+            if docker logs jenkins-smoke 2>&1 | grep -q "Jenkins is fully up and running"; then
+              code="$(docker exec jenkins-smoke curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/login || true)"
+              if [ "$code" = "200" ]; then
+                ready=1
+                echo "Jenkins became ready after $((i * 2))s (HTTP $code on /login)."
+                break
+              fi
+            fi
+            sleep 2
+          done
+
+          echo "=== Jenkins smoke logs ==="
+          docker logs jenkins-smoke 2>&1
+
+          if [ "$ready" -ne 1 ]; then
+            echo "ERROR: Jenkins did not become ready within 180s"
+            exit 1
+          fi
+
+          if docker logs jenkins-smoke 2>&1 | grep -E "Failed to load:|MissingDependencyException"; then
+            echo "ERROR: Plugin loading failure or MissingDependencyException detected in logs!"
+            exit 1
+          fi
+
+          echo "=== Verify curl -sf http://127.0.0.1:8080/login ==="
+          login_code="$(docker exec jenkins-smoke curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/login)"
+          echo "HTTP status: $login_code"
+          test "$login_code" = "200"
+
+          echo "=== Verify all 13 target plugins unpacked and loaded ==="
+          while IFS= read -r plugin_id; do
+            [ -n "$plugin_id" ] || continue
+            docker exec jenkins-smoke test -d "/var/jenkins_home/plugins/${plugin_id}"
+            docker exec jenkins-smoke test ! -e "/var/jenkins_home/plugins/${plugin_id}.jpi.disabled"
+            echo "  [OK] ${plugin_id} unpacked & enabled"
+          done < "$WORK/jenkins-plugins.txt"
+
+          echo "=== Verify DirectoryBrowserSupport.CSP in Java process cmdline ==="
+          docker exec jenkins-smoke bash -euo pipefail -c '
+            found=""
+            for p in /proc/[0-9]*/cmdline; do
+              [ -r "$p" ] || continue
+              if tr "\0" "\n" < "$p" | grep -q "^-Dhudson.model.DirectoryBrowserSupport.CSP="; then
+                found="$(tr "\0" "\n" < "$p" | grep "^-Dhudson.model.DirectoryBrowserSupport.CSP=")"
+                break
+              fi
+            done
+            echo "CMDLINE_CSP=${found}"
+            expected="-Dhudson.model.DirectoryBrowserSupport.CSP=sandbox allow-scripts; default-src '\''self'\''; style-src '\''self'\'' '\''unsafe-inline'\''; script-src '\''self'\'' '\''unsafe-inline'\'' '\''unsafe-eval'\''; img-src '\''self'\'' data:;"
+            test "$found" = "$expected"
+          '
+
+      - name: Create Release and upload offline assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          PLUGIN_COUNT="$(tar -tzf "${PLUGINS_OUT_BASE}.tar.gz" | wc -l)"
+          gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "$TAG" -R "${{ github.repository }}" \
+              --title "Jenkins LTS (${JENKINS_IMAGE}) + Agent + ${PLUGIN_COUNT} Plugins Offline (linux/amd64)" \
+              --notes "Verified single-platform linux/amd64 docker-archive for ${JENKINS_IMAGE} + ${AGENT_IMAGE} and ${PLUGIN_COUNT} offline *.jpi plugins (smoke-tested with --network none). Verify with ${IMAGES_OUT_BASE}.sha256 and ${PLUGINS_OUT_BASE}.sha256."
+          gh release upload "$TAG" -R "${{ github.repository }}" --clobber \
+            "${IMAGES_OUT_BASE}.tar.gz" \
+            "${IMAGES_OUT_BASE}.sha256" \
+            "${PLUGINS_OUT_BASE}.tar.gz" \
+            "${PLUGINS_OUT_BASE}.sha256"

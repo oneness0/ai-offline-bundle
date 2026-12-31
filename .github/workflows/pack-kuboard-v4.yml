@@ -126,9 +126,15 @@ jobs:
               print("=== manifest.json ===")
               print(json.dumps(mf, indent=2))
               found_tags = set()
+              def norm_tag(t):
+                  if t.startswith("docker.io/library/"):
+                      return t.removeprefix("docker.io/library/")
+                  if t.startswith("docker.io/"):
+                      return t.removeprefix("docker.io/")
+                  return t
               for entry in mf:
                   tags = entry.get("RepoTags") or []
-                  found_tags.update(tags)
+                  found_tags.update(norm_tag(t) for t in tags)
                   layers = entry.get("Layers") or []
                   assert len(layers) > 0, f"Empty layers in manifest entry for {tags}"
                   layer_bytes = 0
@@ -145,7 +151,7 @@ jobs:
                   assert c_os == "linux", f"{tags}: config os={c_os}"
                   assert c_arch == "amd64", f"{tags}: config arch={c_arch}"
                   assert layer_bytes > 10 * 1024 * 1024, f"{tags}: layer bytes too small ({layer_bytes})"
-              missing = expected_imgs - found_tags
+              missing = {norm_tag(t) for t in expected_imgs} - found_tags
               assert not missing, f"Missing expected tags in manifest.json: {missing}"
 
               if "index.json" in members:

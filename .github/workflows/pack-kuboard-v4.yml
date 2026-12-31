@@ -1,0 +1,272 @@
+name: Pack Kuboard v4 and MariaDB (linux/amd64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish archive'
+        default: 'kuboard-v4-20261231'
+      kuboard_image:
+        description: 'Kuboard v4 image'
+        default: 'eipwork/kuboard:v4.4.0.0'
+      mariadb_image:
+        description: 'MariaDB image'
+        default: 'mariadb:11.3.2-jammy'
+      out_base:
+        description: 'Output archive base name (without .tar.gz)'
+        default: 'kuboard-v4-mariadb-offline'
+
+permissions:
+  contents: write
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TAG: ${{ inputs.tag || 'kuboard-v4-20261231' }}
+      KUBOARD_IMAGE: ${{ inputs.kuboard_image || 'eipwork/kuboard:v4.4.0.0' }}
+      MARIADB_IMAGE: ${{ inputs.mariadb_image || 'mariadb:11.3.2-jammy' }}
+      OUT_BASE: ${{ inputs.out_base || 'kuboard-v4-mariadb-offline' }}
+      WORK: /tmp/kuboard-work
+
+    steps:
+      - name: Check tool versions and inspect upstream raw manifests
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/parts"
+          skopeo --version
+          docker version --format 'Client={{.Client.Version}} Server={{.Server.Version}} API={{.Server.APIVersion}}'
+          for img in "$KUBOARD_IMAGE" "$MARIADB_IMAGE"; do
+            echo "=== Raw manifest: $img ==="
+            skopeo inspect --raw "docker://${img}" | jq .
+          done
+
+      - name: Export pure single-platform linux/amd64 docker-archives via skopeo
+        run: |
+          set -euo pipefail
+          skopeo copy --override-os linux --override-arch amd64 \
+            "docker://${KUBOARD_IMAGE}" \
+            "docker-archive:${WORK}/parts/kuboard.tar:${KUBOARD_IMAGE}"
+          skopeo copy --override-os linux --override-arch amd64 \
+            "docker://${MARIADB_IMAGE}" \
+            "docker-archive:${WORK}/parts/mariadb.tar:${MARIADB_IMAGE}"
+          ls -lh "$WORK/parts/"
+
+      - name: Merge single-platform docker-archives into one tar (preserving symlinks)
+        run: |
+          set -euo pipefail
+          OUTTAR="$WORK/${OUT_BASE}.tar"
+          python3 - "$OUTTAR" "$WORK/parts/kuboard.tar" "$WORK/parts/mariadb.tar" <<'PY'
+          import copy, io, json, sys, tarfile
+
+          out_path = sys.argv[1]
+          part_paths = sys.argv[2:]
+
+          merged_manifest = []
+          merged_repos = {}
+          written = {}
+
+          with tarfile.open(out_path, "w") as out_tf:
+              for p in part_paths:
+                  with tarfile.open(p, "r") as in_tf:
+                      for m in in_tf.getmembers():
+                          name = m.name.removeprefix("./")
+                          if name == "manifest.json":
+                              data = json.load(in_tf.extractfile(m))
+                              merged_manifest.extend(data)
+                              continue
+                          if name == "repositories":
+                              data = json.load(in_tf.extractfile(m))
+                              for repo, tags in data.items():
+                                  merged_repos.setdefault(repo, {}).update(tags)
+                              continue
+                          sig = (m.type, m.size, m.linkname)
+                          if name in written:
+                              if written[name] != sig:
+                                  raise RuntimeError(f"Collision on {name}: {written[name]} vs {sig}")
+                              continue
+                          fobj = in_tf.extractfile(m) if m.isfile() else None
+                          info = copy.copy(m)
+                          info.name = name
+                          out_tf.addfile(info, fobj)
+                          written[name] = sig
+
+              mf_bytes = json.dumps(merged_manifest, indent=2).encode("utf-8")
+              mf_info = tarfile.TarInfo(name="manifest.json")
+              mf_info.size = len(mf_bytes)
+              mf_info.mode = 0o644
+              out_tf.addfile(mf_info, io.BytesIO(mf_bytes))
+
+              if merged_repos:
+                  rp_bytes = json.dumps(merged_repos, indent=2).encode("utf-8")
+                  rp_info = tarfile.TarInfo(name="repositories")
+                  rp_info.size = len(rp_bytes)
+                  rp_info.mode = 0o644
+                  out_tf.addfile(rp_info, io.BytesIO(rp_bytes))
+
+          print(f"Merged {len(part_paths)} archives -> {out_path} ({len(merged_manifest)} images)")
+          PY
+          ls -lh "$OUTTAR"
+
+      - name: Verify tar structure (manifest.json / index.json / blob sizes > 10MB)
+        run: |
+          set -euo pipefail
+          OUTTAR="$WORK/${OUT_BASE}.tar"
+          python3 - "$OUTTAR" "$KUBOARD_IMAGE" "$MARIADB_IMAGE" <<'PY'
+          import json, sys, tarfile
+
+          tar_path, expected_imgs = sys.argv[1], set(sys.argv[2:])
+          with tarfile.open(tar_path, "r") as tf:
+              members = {m.name.removeprefix("./"): m for m in tf.getmembers()}
+              print(f"Total tar entries: {len(members)}")
+
+              assert "manifest.json" in members, "manifest.json missing from tar!"
+              mf = json.load(tf.extractfile(members["manifest.json"]))
+              print("=== manifest.json ===")
+              print(json.dumps(mf, indent=2))
+              found_tags = set()
+              for entry in mf:
+                  tags = entry.get("RepoTags") or []
+                  found_tags.update(tags)
+                  layers = entry.get("Layers") or []
+                  assert len(layers) > 0, f"Empty layers in manifest entry for {tags}"
+                  layer_bytes = 0
+                  for l in layers:
+                      ln = l.removeprefix("./")
+                      assert ln in members, f"Layer {ln} missing from tar!"
+                      layer_bytes += members[ln].size
+                  cfg_name = entry["Config"].removeprefix("./")
+                  assert cfg_name in members, f"Config {cfg_name} missing from tar!"
+                  cfg = json.load(tf.extractfile(members[cfg_name]))
+                  c_os = cfg.get("os")
+                  c_arch = cfg.get("architecture")
+                  print(f"MANIFEST ENTRY {tags}: os={c_os} arch={c_arch} layers={len(layers)} total_layer_bytes={layer_bytes} ({layer_bytes/1048576:.2f} MiB)")
+                  assert c_os == "linux", f"{tags}: config os={c_os}"
+                  assert c_arch == "amd64", f"{tags}: config arch={c_arch}"
+                  assert layer_bytes > 10 * 1024 * 1024, f"{tags}: layer bytes too small ({layer_bytes})"
+              missing = expected_imgs - found_tags
+              assert not missing, f"Missing expected tags in manifest.json: {missing}"
+
+              if "index.json" in members:
+                  idx = json.load(tf.extractfile(members["index.json"]))
+                  print("=== index.json ===")
+                  print(json.dumps(idx, indent=2))
+                  for d in idx.get("manifests", []):
+                      plat = d.get("platform") or {}
+                      ann = d.get("annotations") or {}
+                      assert plat.get("architecture") != "unknown", f"Attestation/unknown arch manifest found in index.json: {d}"
+                      assert "vnd.docker.reference.type" not in ann, f"Attestation reference manifest found in index.json: {d}"
+          PY
+
+      - name: Verify clean docker rmi + docker load + inspect + runtime metadata
+        run: |
+          set -euo pipefail
+          OUTTAR="$WORK/${OUT_BASE}.tar"
+          docker rmi -f "$KUBOARD_IMAGE" "$MARIADB_IMAGE" >/dev/null 2>&1 || true
+          if docker image inspect "$KUBOARD_IMAGE" >/dev/null 2>&1 || docker image inspect "$MARIADB_IMAGE" >/dev/null 2>&1; then
+            echo "ERROR: images still present before load"
+            exit 1
+          fi
+          docker load -i "$OUTTAR"
+          python3 - <<'PY'
+          import json, os, subprocess
+          imgs = [os.environ["KUBOARD_IMAGE"], os.environ["MARIADB_IMAGE"]]
+          for img in imgs:
+              out = subprocess.check_output(["docker", "image", "inspect", img], text=True)
+              data = json.loads(out)[0]
+              os_name = data.get("Os")
+              arch = data.get("Architecture")
+              size = int(data.get("Size") or 0)
+              layers = (data.get("RootFS") or {}).get("Layers") or []
+              img_id = data.get("Id")
+              cfg = data.get("Config") or {}
+              print(f"POST-LOAD CHECK {img}: Id={img_id} Os={os_name} Arch={arch} Size={size} ({size/1048576:.2f} MiB) Layers={len(layers)}")
+              print(f"  User={cfg.get('User')!r} ExposedPorts={list((cfg.get('ExposedPorts') or {}).keys())} Volumes={list((cfg.get('Volumes') or {}).keys())}")
+              print(f"  Entrypoint={cfg.get('Entrypoint')} Cmd={cfg.get('Cmd')}")
+              assert os_name == "linux", f"{img}: unexpected Os={os_name}"
+              assert arch == "amd64", f"{img}: unexpected Arch={arch}"
+              assert size > 10 * 1024 * 1024, f"{img}: size too small ({size} bytes)"
+              assert len(layers) > 0, f"{img}: empty RootFS.Layers"
+          PY
+          echo "=== Runtime probe: Kuboard ==="
+          docker run --rm --entrypoint sh "$KUBOARD_IMAGE" -c 'id; ls -ld /app /app/logs 2>&1 || true; command -v curl wget java bash 2>&1 || true' || true
+          echo "=== Runtime probe: MariaDB ==="
+          docker run --rm --entrypoint bash "$MARIADB_IMAGE" -c 'id mysql; ls -ld /var/lib/mysql 2>&1 || true; command -v healthcheck.sh mariadb-admin mysqladmin 2>&1 || true' || true
+
+      - name: Smoke-push loaded images to local registry:2 and verify manifests
+        run: |
+          set -euo pipefail
+          docker run -d --name test-reg -p 127.0.0.1:5000:5000 registry:2
+          trap 'docker rm -f test-reg >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 15); do
+            if curl -sf http://127.0.0.1:5000/v2/ >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          KUBOARD_TAG="${KUBOARD_IMAGE##*:}"
+          MARIADB_TAG="${MARIADB_IMAGE##*:}"
+          for pair in \
+            "${KUBOARD_IMAGE}|platform/kuboard:${KUBOARD_TAG}" \
+            "${MARIADB_IMAGE}|platform/mariadb:${MARIADB_TAG}"; do
+            src="${pair%%|*}"
+            dst="${pair##*|}"
+            docker tag "$src" "127.0.0.1:5000/${dst}"
+            docker push "127.0.0.1:5000/${dst}"
+          done
+          python3 - "$KUBOARD_TAG" "$MARIADB_TAG" <<'PY'
+          import json, sys, urllib.request
+          accept = ", ".join([
+              "application/vnd.docker.distribution.manifest.v2+json",
+              "application/vnd.oci.image.manifest.v1+json",
+              "application/vnd.docker.distribution.manifest.list.v2+json",
+              "application/vnd.oci.image.index.v1+json",
+          ])
+          targets = [
+              ("platform/kuboard", sys.argv[1]),
+              ("platform/mariadb", sys.argv[2]),
+          ]
+          for repo, tag in targets:
+              url = f"http://127.0.0.1:5000/v2/{repo}/manifests/{tag}"
+              req = urllib.request.Request(url, headers={"Accept": accept})
+              with urllib.request.urlopen(req) as resp:
+                  ctype = resp.headers.get("Content-Type", "")
+                  digest = resp.headers.get("Docker-Content-Digest", "")
+                  body = json.loads(resp.read().decode())
+              print(f"REGISTRY CHECK {repo}:{tag}: Content-Type={ctype} Digest={digest} schema={body.get('schemaVersion')} mediaType={body.get('mediaType')}")
+              if "manifests" in body:
+                  raise AssertionError(f"Expected single-platform manifest, got index: {json.dumps(body, indent=2)}")
+              layers = body.get("layers") or []
+              total_compressed = sum(int(l.get("size") or 0) for l in layers)
+              print(f"  layers={len(layers)} total_compressed_bytes={total_compressed} ({total_compressed/1048576:.2f} MiB)")
+              assert len(layers) > 0 and total_compressed > 10 * 1024 * 1024
+              cfg_digest = body["config"]["digest"]
+              cfg_url = f"http://127.0.0.1:5000/v2/{repo}/blobs/{cfg_digest}"
+              with urllib.request.urlopen(cfg_url) as resp:
+                  cfg = json.loads(resp.read().decode())
+              print(f"  config os={cfg.get('os')} arch={cfg.get('architecture')}")
+              assert cfg.get("os") == "linux" and cfg.get("architecture") == "amd64"
+          PY
+
+      - name: Compress and generate SHA256
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          gzip -9 -c "${OUT_BASE}.tar" > "${OUT_BASE}.tar.gz"
+          sha256sum "${OUT_BASE}.tar.gz" > "${OUT_BASE}.sha256"
+          ls -lh "${OUT_BASE}.tar" "${OUT_BASE}.tar.gz" "${OUT_BASE}.sha256"
+          cat "${OUT_BASE}.sha256"
+
+      - name: Create Release and upload offline assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "$TAG" -R "${{ github.repository }}" \
+              --title "Kuboard v4 (${KUBOARD_IMAGE}) + MariaDB (${MARIADB_IMAGE}) Offline (linux/amd64)" \
+              --notes "Verified single-platform linux/amd64 docker-archive for ${KUBOARD_IMAGE} and ${MARIADB_IMAGE} (exported via skopeo, zero attestation stubs). Verify with ${OUT_BASE}.sha256."
+          gh release upload "$TAG" -R "${{ github.repository }}" --clobber \
+            "${OUT_BASE}.tar.gz" "${OUT_BASE}.sha256"

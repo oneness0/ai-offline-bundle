@@ -270,18 +270,60 @@ jobs:
           cat <<'EOF' > "$WORK/jenkins-plugins.txt"
           git
           gitlab-plugin
+          gitlab-branch-source
+          git-parameter
+          list-git-branches-parameter
           workflow-aggregator
+          pipeline-stage-view
+          pipeline-graph-view
+          pipeline-utility-steps
+          pipeline-input-step
+          lockable-resources
+          build-timeout
+          ws-cleanup
+          copyartifact
+          rebuild
+          parameterized-trigger
+          uno-choice
+          validating-string-parameter
+          hidden-parameter
+          parameter-separator
+          jobConfigHistory
+          audit-trail
+          configuration-as-code
+          role-strategy
+          matrix-auth
           kubernetes
+          kubernetes-cli
+          docker-workflow
+          docker-commons
+          ssh-agent
+          publish-over-ssh
+          http_request
+          sonar
+          junit
+          code-coverage-api
+          htmlpublisher
+          warnings-ng
+          badge
+          build-name-setter
+          nodejs
+          pipeline-maven
+          golang
+          gradle
+          email-ext
+          mailer
+          generic-webhook-trigger
           credentials
           credentials-binding
-          sonar
-          htmlpublisher
-          localization-zh-cn
-          nodejs
+          plain-credentials
+          ssh-credentials
           timestamper
           ansicolor
+          localization-zh-cn
           dark-theme
           mcp-server
+          monitoring
           EOF
           chmod 777 "$WORK/plugins-out"
           docker run --rm \
@@ -292,6 +334,7 @@ jobs:
             --war /usr/share/jenkins/jenkins.war \
             --plugin-download-directory /out/plugins \
             --plugin-file /tmp/plugins.txt \
+            --view-all-security-warnings \
             --verbose
           echo "=== Downloaded plugin files ==="
           ls -lh "$WORK/plugins-out"
@@ -363,7 +406,7 @@ jobs:
             "$JENKINS_IMAGE"
 
           ready=0
-          for i in $(seq 1 90); do
+          for i in $(seq 1 120); do
             if ! docker inspect -f '{{.State.Running}}' jenkins-smoke 2>/dev/null | grep -q '^true$'; then
               echo "ERROR: jenkins-smoke container exited unexpectedly!"
               docker logs jenkins-smoke || true
@@ -384,7 +427,7 @@ jobs:
           docker logs jenkins-smoke 2>&1
 
           if [ "$ready" -ne 1 ]; then
-            echo "ERROR: Jenkins did not become ready within 180s"
+            echo "ERROR: Jenkins did not become ready within 240s"
             exit 1
           fi
 

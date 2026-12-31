@@ -727,6 +727,8 @@ jobs:
             has_nosig=0
             for p in /proc/[0-9]*/cmdline; do
               [ -r "$p" ] || continue
+              comm_file="$(dirname "$p")/comm"
+              [ "$(cat "$comm_file" 2>/dev/null || true)" = "java" ] || continue
               if tr "\0" "\n" < "$p" | grep -q "^-Dhudson.model.DirectoryBrowserSupport.CSP="; then
                 found_csp="$(tr "\0" "\n" < "$p" | grep "^-Dhudson.model.DirectoryBrowserSupport.CSP=")"
               fi
